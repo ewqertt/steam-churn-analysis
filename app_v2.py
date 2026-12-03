@@ -90,11 +90,11 @@ st.markdown("""
         border: 1px solid rgba(255,75,75,0.55);
         border-left: 6px solid #ff4b4b;
         border-radius: 12px;
-        padding: 16px 20px;
+        padding: 14px 20px;
         margin: 12px 0 18px 0;
     }
-    .verdict-title { font-size: 18px; font-weight: 800; color: #ff8a8a; margin-bottom: 6px; }
-    .verdict-body { font-size: 14.5px; color: #eef4fa; line-height: 1.65; }
+    .verdict-title { font-size: 18px; font-weight: 800; color: #ff8a8a; margin-bottom: 4px; }
+    .verdict-body { font-size: 14.5px; color: #eef4fa; line-height: 1.6; }
     .kpi-card {
         background: linear-gradient(145deg, #171a21 0%, #1e2532 100%);
         border: 1px solid #2a3f5a;
@@ -125,11 +125,18 @@ st.markdown("""
         font-weight: bold;
         border-bottom: 1px solid #ff4b4b;
     }
+    .action-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+        align-items: stretch;
+    }
     .action-card {
         background: #171d29;
         border: 1px solid #2c3e50;
         border-radius: 12px;
         padding: 16px 18px;
+        box-sizing: border-box;
         height: 100%;
     }
     .explain-strip {
@@ -142,6 +149,17 @@ st.markdown("""
         color: #dce9f5;
         line-height: 1.6;
     }
+    .chart-note {
+        background: rgba(23, 29, 41, 0.85);
+        border-left: 3px solid #66c0f4;
+        border-radius: 6px;
+        padding: 9px 13px;
+        margin-top: -6px;
+        margin-bottom: 16px;
+        font-size: 13px;
+        color: #c7d5e0;
+        line-height: 1.55;
+    }
     .dot-blue {
         display: inline-block; width: 10px; height: 10px; border-radius: 50%;
         background-color: #66c0f4; margin-right: 7px;
@@ -149,6 +167,11 @@ st.markdown("""
     .dot-red {
         display: inline-block; width: 10px; height: 10px; border-radius: 50%;
         background-color: #ff4b4b; margin-right: 7px;
+    }
+    @media (max-width: 768px) {
+        .step-grid, .action-grid {
+            grid-template-columns: 1fr;
+        }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -229,7 +252,6 @@ CHINESE_GAME_MAP = {
     "fc": {"appid": "2669320", "name": "EA SPORTS FC 25"}
 }
 
-# 同類型競品資料庫（供系統依據遊戲 A 的類型自動推薦同類遊戲）
 SAME_GENRE_CATALOG = [
     {"appid": "2358720", "name": "Black Myth: Wukong (黑神話：悟空)", "short": "黑神話：悟空", "category": "動作 RPG", "genres": ["動作", "角色扮演", "冒險", "Action", "RPG", "Adventure"]},
     {"appid": "1245620", "name": "ELDEN RING (艾爾登法環)", "short": "艾爾登法環", "category": "動作 RPG", "genres": ["動作", "角色扮演", "Action", "RPG"]},
@@ -809,7 +831,7 @@ def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, use_
     st.session_state["data_ready"] = True
 
 # ==========================================
-# 5. 側邊欄：隨時切換遊戲 ＋ 進階資料科學參數
+# 5. 側邊欄：隨時切換遊戲 ＋ 進階參數調整
 # ==========================================
 with st.sidebar:
     st.header("操作面板")
@@ -820,7 +842,7 @@ with st.sidebar:
         st.divider()
 
     st.subheader("快速切換／比較遊戲")
-    sb_kw1 = st.text_input("主體檢遊戲", value="黑神話", key="sb_kw1")
+    sb_kw1 = st.text_input("主要遊戲", value="黑神話", key="sb_kw1")
     sb_games1 = smart_steam_search(sb_kw1)
     sb_appid1, sb_name1 = None, ""
     if sb_games1:
@@ -845,7 +867,7 @@ with st.sidebar:
     sb_run = st.button("套用並開始體檢", type="primary", use_container_width=True, key="sb_run")
 
     st.divider()
-    with st.expander("進階資料科學參數（評審/研究用）", expanded=False):
+    with st.expander("進階參數調整", expanded=False):
         target_count = st.slider("分析評論數量 (N)", 100, 1200, 400, 100)
         churn_mins = st.slider("判定「真的退坑」門檻 ΔT (分鐘)", 0, 180, 60, 15,
                                help="留負評後，如果後續新增遊玩時間不超過這個分鐘數，就判定為實質退坑")
@@ -883,7 +905,7 @@ if not st.session_state["data_ready"]:
     col_g1, col_vs, col_g2 = st.columns([1.2, 0.25, 1.2])
 
     with col_g1:
-        st.markdown('<h4><span class="dot-blue"></span>遊戲 A（主要體檢對象）</h4>', unsafe_allow_html=True)
+        st.markdown('<h4><span class="dot-blue"></span>遊戲 A（主要遊戲）</h4>', unsafe_allow_html=True)
         home_kw1 = st.text_input("輸入遊戲名稱或 AppID", value="黑神話", key="home_kw1")
         home_games1 = smart_steam_search(home_kw1)
         h_appid1, h_name1 = None, ""
@@ -956,7 +978,7 @@ if not st.session_state["data_ready"]:
                 st.rerun()
 
     st.write("")
-    with st.expander("查看其他熱門「同類型」展覽示範組（射擊／生存／運動）", expanded=False):
+    with st.expander("查看其他熱門「同類型」示範組（射擊／生存／運動）", expanded=False):
         g_col1, g_col2, g_col3 = st.columns(3)
         if g_col1.button("PUBG vs Apex Legends\n（同屬：多人大逃殺射擊）", use_container_width=True, key="preset_fps"):
             load_game_pair("578080", "PUBG: BATTLEGROUNDS (絕地求生)", "1172470", "Apex Legends", target_count, churn_mins, use_pk=True)
@@ -977,7 +999,6 @@ else:
 
     selected_name = st.session_state["selected_name"]
     selected_appid = st.session_state["selected_appid"]
-    source_type = st.session_state["source_type"]
 
     df_absa, kw_hits = run_sentence_absa(df_reviews)
     ppi_df = calculate_ppi(df_reviews, df_absa, prior_strength=float(prior_c))
@@ -1010,18 +1031,11 @@ else:
     with col_info:
         top_r1, top_r2 = st.columns([2.6, 1.0])
         with top_r1:
-            st.subheader(f"目前體檢遊戲：{selected_name}")
+            st.subheader(f"目前主要遊戲：{selected_name}")
         with top_r2:
             if st.button("重選／更換比較遊戲", use_container_width=True):
                 st.session_state["data_ready"] = False
                 st.rerun()
-
-        if source_type == "live":
-            st.success("資料來源：已連線 Steam 官方商店，即時抓取最新繁／簡體中文評論完成分析")
-        elif source_type == "uploaded_csv":
-            st.success("資料來源：使用本地上傳的評論資料集完成分析")
-        else:
-            st.info("資料來源：已自動載入該遊戲離線歷史基準資料集（Offline Benchmark Snapshot）確保展覽不斷線")
 
         dl1, dl2 = st.columns(2)
         with dl1:
@@ -1033,16 +1047,16 @@ else:
                 st.download_button("匯出體檢報告 (.md)", data=md_brief.encode("utf-8"),
                                    file_name=f"steam_report_{selected_appid}.md", mime="text/markdown", use_container_width=True)
 
+    # 精簡版體檢結論
     if not ppi_df.empty:
         top1 = ppi_df.iloc[0]
         top1_name = top1["痛點屬性"]
         top1_plain = ASPECT_PLAIN_DESC.get(top1_name, "核心遊戲體驗問題")
         st.markdown(f"""
         <div class="verdict-box">
-            <div class="verdict-title">3 秒體檢結論：最害《{selected_name}》玩家退坑的頭號殺手是【{top1_name}】</div>
+            <div class="verdict-title">體檢結論：頭號退坑主因【{top1_name}】</div>
             <div class="verdict-body">
-                • <strong>核心災情</strong>：大量玩家反映「<strong>{top1_plain}</strong>」，系統算出它的修復急迫度高達 <strong>{top1['痛點衝擊指數 (PPI)']} / 100 分</strong>（退坑風險是一般玩家的 <strong>{top1['流失勝算比 (OR)']}</strong>）。<br>
-                • <strong>營收警訊</strong>：每 10 位給負評的玩家裡，就有 <strong>{churn_in_neg/10:.1f} 位</strong>罵完後幾乎沒再開過遊戲，其中 <strong>{refund_cnt} 位</strong>更是在剛買 2 小時內就踩到 Steam 無條件退款紅線。
+                玩家最常反映「<strong>{top1_plain}</strong>」，退坑風險為一般玩家的 <strong>{top1['流失勝算比 (OR)']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），建議列為最優先修復項目。
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -1109,18 +1123,18 @@ else:
             low_last = ppi_df.iloc[-1]
 
             st.markdown(f"""
-            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; align-items: stretch;">
-              <div class="action-card" style="border-top: 4px solid #ff4b4b; box-sizing: border-box;">
+            <div class="action-grid">
+              <div class="action-card" style="border-top: 4px solid #ff4b4b;">
                 <h4 style="color:#ff6b6b;">P0 第一優先：馬上緊急修復</h4>
                 <p><strong>鎖定問題：{top1['痛點屬性']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} 分）</p>
                 <p>遇到這個問題的玩家，中位數只玩了 <strong>{top1['負評中位數時數 (hr)']} 小時</strong>就寫負評，最容易引發剛買就退款的雪崩效應，建議研發團隊立刻優先搶修。</p>
               </div>
-              <div class="action-card" style="border-top: 4px solid #ffa15a; box-sizing: border-box;">
+              <div class="action-card" style="border-top: 4px solid #ffa15a;">
                 <h4 style="color:#ffa15a;">P1 第二優先：近期版本改善</h4>
                 <p><strong>鎖定問題：{top2['痛點屬性']}</strong>（急迫度 {top2['痛點衝擊指數 (PPI)']} 分）</p>
                 <p>這個問題會讓 <strong>{top2['平滑流失轉化率 (%)']}%</strong> 的負評玩家選擇退坑，主要傷害玩了約 <strong>{top2['負評中位數時數 (hr)']} 小時</strong>的中期玩家，建議在下個大改版前提出對策。</p>
               </div>
-              <div class="action-card" style="border-top: 4px solid #4ecdc4; box-sizing: border-box;">
+              <div class="action-card" style="border-top: 4px solid #4ecdc4;">
                 <h4 style="color:#4ecdc4;">P2 第三優先：常態慢慢微調</h4>
                 <p><strong>鎖定問題：{low_last['痛點屬性']}</strong>（急迫度 {low_last['痛點衝擊指數 (PPI)']} 分）</p>
                 <p>抱怨這塊的玩家通常已玩超過 <strong>{low_last['負評中位數時數 (hr)']} 小時</strong>，屬於邊罵邊玩的核心鐵粉，排進平常例行更新調整即可，不用跟緊急 Bug 搶人力。</p>
@@ -1226,7 +1240,7 @@ else:
                 with p_img1:
                     h1 = get_game_header_url(selected_appid)
                     if h1:
-                        st.image(h1, caption=f"[藍線] 主體檢遊戲：{selected_name}", use_container_width=True)
+                        st.image(h1, caption=f"[藍線] 主要遊戲：{selected_name}", use_container_width=True)
                     else:
                         st.info(f"[藍線] {selected_name}")
                 with p_img2:
@@ -1254,15 +1268,15 @@ else:
             else:
                 st.info("目前為單款遊戲體檢模式。請點擊上方「重選／更換比較遊戲」或在左側開啟「開啟雙遊戲 PK 比較」選擇同類型對手即可對決。")
 
-        # --- TAB 4: 資料科學與統計驗證 ---
+        # --- TAB 4: 資料科學與統計驗證（附每張圖的白話解讀） ---
         with tabs[3]:
             st.markdown("""
             <div class="explain-strip">
-                <strong>資料科學核心方法論驗證專區：</strong> 完整呈現背後的統計推論（勝算比 95% CI 森林圖、卡方檢定、貝葉斯平滑）、監督式機器學習模型評估（ROC-AUC、XAI 係數）以及參數敏感度穩健性檢驗（Kendall's W）。
+                <strong>這頁在驗證什麼？</strong> 前幾頁的排行榜與結論不是憑感覺排出來的，本頁透過<strong>統計檢定、機器學習模型與參數穩定度測試</strong>，證明這些痛點確實會顯著提高退坑風險，且排名相當可靠。
             </div>
             """, unsafe_allow_html=True)
 
-            st.markdown("#### 1. 統計推論：勝算比 95% 信賴區間森林圖 & 貝葉斯小樣本平滑")
+            st.markdown("#### 1. 統計推論：這些問題「真的」會害玩家更容易退坑嗎？")
             s1, s2 = st.columns(2)
             with s1:
                 f_df = ppi_df.sort_values("_or_num", ascending=True).copy()
@@ -1279,7 +1293,7 @@ else:
                     hovertemplate="<b>%{y}</b><br>Odds Ratio: %{x:.2f}x<extra></extra>"
                 ))
                 fig_forest.add_vline(x=1.0, line_dash="dash", line_color="#ffa15a",
-                                     annotation_text="OR = 1.0 (無顯著影響線)", annotation_position="top right")
+                                     annotation_text="基準線 OR = 1.0", annotation_position="bottom right")
                 fig_forest.update_layout(
                     xaxis_type="log", template="plotly_dark",
                     title="流失勝算比 (Odds Ratio) 95% CI 森林圖（對數軸）",
@@ -1287,6 +1301,11 @@ else:
                     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)", height=340
                 )
                 st.plotly_chart(fig_forest, use_container_width=True)
+                st.markdown("""
+                <div class="chart-note">
+                    <strong>怎麼看這張圖：</strong> 橘色虛線（1.0）代表「沒影響」。<strong>紅點越靠右邊</strong>，代表遇到這個問題的玩家越容易退坑（例如 5 代表退坑風險是一般人的 5 倍）；左右的細橫線是 95% 誤差範圍，整條都在虛線右側即具統計顯著性。
+                </div>
+                """, unsafe_allow_html=True)
 
             with s2:
                 melt_b = ppi_df.melt(id_vars="痛點屬性", value_vars=["原始負評率 (%)", "平滑負評率 (%)"], var_name="估計方法", value_name="負評率 (%)")
@@ -1294,14 +1313,20 @@ else:
                                    color_discrete_map={"原始負評率 (%)": "#6c7a89", "平滑負評率 (%)": "#66c0f4"},
                                    template="plotly_dark", title=f"貝葉斯平滑校正前後對照 (先驗強度 C = {prior_c})")
                 fig_bayes.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)",
-                                        xaxis_title="", height=340)
+                                        xaxis_title="", margin=dict(b=60), height=340)
                 st.plotly_chart(fig_bayes, use_container_width=True)
+                st.markdown("""
+                <div class="chart-note">
+                    <strong>怎麼看這張圖：</strong> 若某個分類只有極少數人提到（例如 2 則全是負評），直接算負評率會衝到 100% 造成失真。<strong>藍色柱子</strong>是經過貝葉斯平滑修正後的數值，可避免小樣本誤判，讓各項目公平比較。
+                </div>
+                """, unsafe_allow_html=True)
 
             show_cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "流失勝算比 (OR)", "OR 95% 信賴區間", "卡方檢定 p-value", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
             st.dataframe(ppi_df[show_cols], use_container_width=True, hide_index=True)
+            st.caption("註：卡方檢定 p-value 旁的星號（* / ** / ***）代表統計顯著程度，星號越多表示該痛點與玩家退坑的關聯越不可能是巧合。")
 
             st.divider()
-            st.markdown("#### 2. 監督式機器學習模型評估（ROC-AUC）與特徵可解釋性（XAI）")
+            st.markdown("#### 2. 機器學習驗證：AI 能不能靠這些痛點準確預測玩家退坑？")
             if ml_ready:
                 lr_prob = lr_pipe.predict_proba(X_te)[:, 1]
                 rf_prob = rf_clf.predict_proba(X_te)[:, 1]
@@ -1330,6 +1355,11 @@ else:
                                           xaxis_title="False Positive Rate", yaxis_title="True Positive Rate",
                                           paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)", height=340)
                     st.plotly_chart(fig_roc, use_container_width=True)
+                    st.markdown("""
+                    <div class="chart-note">
+                        <strong>怎麼看這張圖：</strong> 檢驗機器學習模型預測「玩家會不會退坑」的準度。灰色虛線（0.50）代表亂猜，<strong>藍／綠線越往左上角拱起、AUC 越接近 1.0</strong>，代表透過這些遊戲痛點預測退坑越準確。
+                    </div>
+                    """, unsafe_allow_html=True)
 
                 with ml_c2:
                     coefs = lr_pipe.named_steps["clf"].coef_[0]
@@ -1346,11 +1376,16 @@ else:
                     fig_imp.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)",
                                           yaxis_title="", height=340)
                     st.plotly_chart(fig_imp, use_container_width=True)
+                    st.markdown("""
+                    <div class="chart-note">
+                        <strong>怎麼看這張圖：</strong> 拆解模型是看哪些條件來判斷退坑。<strong>紅色長條向右越長</strong>，代表這個因素越會逼走玩家；<strong>綠色長條向左</strong>，則代表該因素有助於留住玩家（例如玩越久通常越不容易退坑）。
+                    </div>
+                    """, unsafe_allow_html=True)
             else:
                 st.info("目前這組資料類別分布過於偏斜，請調整參數或更換遊戲檢視模型評估結果。")
 
             st.divider()
-            st.markdown("#### 3. 痛點共現關聯與參數敏感度驗證（Kendall's W 排序一致性）")
+            st.markdown("#### 3. 關聯與穩定度檢驗：痛點會一起爆發嗎？換條件排名會跑掉嗎？")
             v1, v2 = st.columns([1.0, 1.2])
             with v1:
                 neg_only_co = df_absa[df_absa["is_neg"]]
@@ -1363,6 +1398,11 @@ else:
                     )
                     fig_heat.update_layout(paper_bgcolor="rgba(0,0,0,0)", height=340)
                     st.plotly_chart(fig_heat, use_container_width=True)
+                    st.markdown("""
+                    <div class="chart-note">
+                        <strong>怎麼看這張圖：</strong> 顯示玩家最常在同一則負評裡「同時抱怨哪兩件事」。<strong>格子顏色越深、數字越大</strong>，代表這兩個問題越常連鎖爆發，工程團隊可考慮一併排查。
+                    </div>
+                    """, unsafe_allow_html=True)
 
             with v2:
                 sens_df, kendall_w = run_sensitivity_kendall_w(df_reviews, prior_strength=float(prior_c))
@@ -1374,3 +1414,8 @@ else:
                     )
                     fig_sens.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)", height=340)
                     st.plotly_chart(fig_sens, use_container_width=True)
+                    st.markdown("""
+                    <div class="chart-note">
+                        <strong>怎麼看這張圖：</strong> 測試把「判定退坑的時間門檻」從 15 分鐘拉寬到 180 分鐘時，五大痛點的順序會不會亂跳。<strong>線條越平穩不交叉、W 值越接近 1.0</strong>，代表系統的修復順序非常穩定可靠。
+                    </div>
+                    """, unsafe_allow_html=True)
