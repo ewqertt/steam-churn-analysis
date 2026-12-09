@@ -6,14 +6,16 @@ import json
 import math
 import time
 import re
-import random
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import plotly.express as px
 import plotly.graph_objects as go
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.dummy import DummyClassifier
 from sklearn.metrics import roc_curve, roc_auc_score, f1_score, accuracy_score
 
 # ==========================================
@@ -181,11 +183,11 @@ st.markdown("""
     <div class="hero-title">Steam 遊戲體檢儀：找出「真正害玩家退坑」的致命傷</div>
     <div class="hero-sub">
         玩家給負評時，有些只是嘴上抱怨、隔天照樣玩；有些卻是<strong>罵完再也不開遊戲，甚至直接退款</strong>。<br>
-        這套系統會自動讀取玩家評論與後續遊玩紀錄，幫開發團隊從海量留言中揪出<strong>最致命的退坑原因</strong>，並自動推薦<strong>同類型競品</strong>進行橫向比較。
+        這套系統即時連線 Steam 官方 API 讀取真實玩家評論與後續遊玩紀錄，從海量留言中揪出<strong>最致命的退坑原因</strong>，並自動推薦<strong>同類型競品</strong>進行橫向比較。
     </div>
     <div class="step-grid">
         <div class="step-box">
-            <div class="step-num">STEP 1｜抓評論＋看後續遊玩時數</div>
+            <div class="step-num">STEP 1｜即時抓評論＋看後續遊玩時數</div>
             <div class="step-text">比對「寫負評時」與「總遊玩時數」，分辨玩家是嘴上抱怨，還是真的退坑了。</div>
         </div>
         <div class="step-box">
@@ -194,14 +196,14 @@ st.markdown("""
         </div>
         <div class="step-box">
             <div class="step-num">STEP 3｜算出 0～100 修復急迫度排行</div>
-            <div class="step-text">結合統計檢定與機器學習，直接給出「馬上修 / 近期修 / 慢慢調」決策建議。</div>
+            <div class="step-text">結合負評母體統計檢定與機器學習驗證，給出「馬上修 / 近期修 / 慢慢調」決策建議。</div>
         </div>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
 # ==========================================
-# 2. 領域關鍵字詞典、同類型競品庫與基準樣本池
+# 2. 領域關鍵字詞典與同類型競品庫（純粹遊戲索引，不含任何模擬評論）
 # ==========================================
 ASPECT_KEYWORDS = {
     "效能與 Bug": ["閃退", "崩潰", "優化", "幀數", "fps", "黑屏", "卡死", "bug", "報錯", "顯卡", "掉幀", "當機", "著色器", "卡頓", "記憶體"],
@@ -299,87 +301,12 @@ CURATED_PEER_MAP = {
 
 CATALOG_BY_ID = {g["appid"]: g for g in SAME_GENRE_CATALOG}
 
-GAME_SNAPSHOT_POOLS = {
-    "2358720": [
-        ("第三章浮屠界掉幀超級嚴重，4070顯卡開中畫質還是狂閃退，著色器編譯崩潰三次直接退費", False, 1.5, 0.0, 48),
-        ("剛買進去編譯著色器就一直黑屏閃退，貼圖載入也出問題，根本進不去遊戲已申請退款", False, 0.8, 0.0, 62),
-        ("打完亢金龍直接黑屏閃退存檔差點壞掉，優化沒做好之前不建議入手", False, 8.4, 0.0, 19),
-        ("畫面美術很頂，但水簾洞幀數暴跌到20幀還當機兩次，完全影響戰鬥體驗直接關遊戲", False, 1.9, 5.0, 34),
-        ("雖然偶爾掉幀小卡頓但調低陰影後勉強能玩，希望官方盡快出優化補丁", False, 16.0, 480.0, 7),
-        ("空氣牆多到離譜！地圖沒有小地圖引導很容易迷路，探索機制設計得很折磨人", False, 12.5, 10.0, 85),
-        ("模組卡死在石頭縫裡兩次，加上視角鎖定bug，機制細節很粗糙勸退", False, 6.2, 20.0, 14),
-        ("後期數值平衡有點失控，部分法術削弱後容錯率太低，玩到後面變成純坐牢", False, 31.5, 30.0, 27),
-        ("某些Boss傷害數值設計不合理，但多死幾次背板還是打過了，希望後續調整平衡", False, 28.0, 650.0, 9),
-        ("部分場景貼圖偶爾延遲載入，但整體畫面美術還是很頂，繼續推進度", False, 19.5, 900.0, 4),
-        ("美術風格與戰鬥打擊感神作等級，雖然偶爾有小bug但整體非常震撼推薦", True, 45.2, 600.0, 31),
-        ("畫質精緻到像在看電影，Boss戰演出超美，這價格完全良心之作", True, 52.0, 840.0, 40)
-    ],
-    "1245620": [
-        ("DLC幽影樹數值平衡完全失控，王的傷害破格兩刀秒人，玩到後面變成純坐牢直接棄坑", False, 95.0, 0.0, 88),
-        ("後期Boss難度曲線太離譜，武器削弱太多導致流派沒辦法玩，數值設計很讓人失望", False, 120.0, 10.0, 65),
-        ("打大王時視角鎖定一直亂飄，地圖引導也不夠清楚，探索機制有時很折磨", False, 42.0, 15.0, 44),
-        ("開放世界場景一開光追幀數就掉到30幀，偶爾還會卡頓閃退，優化還是不夠好", False, 1.8, 0.0, 37),
-        ("連線合作找朋友召喚常常斷線連不上伺服器，多人機制真的該改進", False, 64.0, 25.0, 29),
-        ("部分法術被削弱後打起來比較辛苦，但熟悉節奏後還是每天繼續推圖", False, 150.0, 520.0, 14),
-        ("雖然偶爾卡頓但開放世界美術風景跟探索感依然神作等級，非常推薦", True, 180.0, 900.0, 52),
-        ("美術光影與地圖設計頂尖，戰鬥手感流暢好玩，值得一玩再玩", True, 210.0, 1100.0, 41)
-    ],
-    "578080": [
-        ("幀數優化還是一樣糟糕，煙霧彈一丟FPS直接掉到30，顯卡風扇狂轉直接關遊戲退坑", False, 1.7, 0.0, 42),
-        ("每次改版更新完就必閃退報錯，記憶體占用高到離譜，優化越做越回去", False, 14.3, 0.0, 35),
-        ("落地建築物貼圖還沒載入完成就卡死當機，畫面效能表現真的勸退", False, 1.9, 0.0, 28),
-        ("亞服外掛滿天飛，每場決賽圈都有透視鎖頭，舉報系統根本裝飾用，徹底退坑", False, 420.0, 0.0, 112),
-        ("匹配機制完全失衡加上伺服器延遲超高，新手剛玩就被炸魚還斷線，體驗極差", False, 9.5, 10.0, 49),
-        ("更新後伺服器延遲超高，封包遺失率一直跳紅字，開鏡瞬間直接斷線掉線", False, 185.0, 12.0, 54),
-        ("伺服器晚上尖峰時段偶爾會跳ping，只能換日服繼續跟朋友排", False, 310.0, 540.0, 11),
-        ("武器數值平衡越改越爛，某幾把衝鋒槍傷害超模，但習慣後還是每天上線打兩把", False, 510.5, 420.0, 18),
-        ("跟朋友四排吃雞還是很歡樂，地圖機制豐富，只是偶爾會遇到外掛", True, 650.0, 960.0, 22),
-        ("槍械手感跟戰術配合依然是射擊遊戲頂尖，老玩家還是很推薦", True, 820.0, 1200.0, 19)
-    ],
-    "1172470": [
-        ("伺服器根本土豆做的，每兩場就封包遺失掉線斷線，延遲高到沒辦法對槍直接退坑", False, 240.0, 0.0, 96),
-        ("配對匹配機制極度失衡，單排一直排到頂獵三排車隊，打起來純坐牢勸退", False, 110.0, 5.0, 82),
-        ("亞服外掛跟腳本作弊抓不完，舉報系統完全沒反應，徹底對這遊戲失望", False, 350.0, 0.0, 105),
-        ("新賽季英雄數值平衡做壞了，某角色技能超模破壞體驗，希望快點削弱", False, 190.0, 420.0, 31),
-        ("改版通行證機制越來越坑，加上偶爾伺服器跳ping，先退坑觀望", False, 85.0, 10.0, 48),
-        ("更新後進遊戲偶爾報錯閃退，還好重開能連回去繼續打", False, 130.0, 480.0, 12),
-        ("移動手感跟團隊槍戰節奏還是射擊遊戲裡最好玩的，跟朋友開黑很歡樂推薦", True, 410.0, 860.0, 39),
-        ("角色技能搭配機制優秀，畫面特效流暢，老玩家依舊推薦", True, 520.0, 950.0, 27)
-    ],
-    "1623730": [
-        ("記憶體洩漏問題嚴重，玩兩小時FPS就暴跌必須重開遊戲，優化太差退坑了", False, 1.9, 0.0, 43),
-        ("據點帕魯一多幀數直接掉到個位數，還頻繁閃退回桌面，暫時不玩了", False, 15.4, 0.0, 31),
-        ("官方伺服器卡頓到沒辦法玩，每十分鐘斷線回溯一次，蓋好的基地直接消失", False, 28.0, 0.0, 76),
-        ("連線延遲嚴重且頻繁掉線，加上帕魯卡死bug，跟朋友連機體驗極差直接退坑", False, 11.2, 5.0, 51),
-        ("帕魯在基地經常卡死在屋頂不吃飯，AI尋路機制bug太多，暫時先放著等更新", False, 42.5, 35.0, 21),
-        ("後期抓寵數值平衡有點單調，但跟朋友連線蓋基地還是玩了很久", False, 55.0, 600.0, 8),
-        ("玩法融合抓寵跟生存建造非常上頭，畫面風格可愛又好玩，非常推薦", True, 68.0, 780.0, 35)
-    ]
-}
-
-DEFAULT_SNAPSHOT_POOL = [
-    ("更新後一直閃退回桌面，剛買不到兩小時直接申請退款", False, 1.2, 0.0, 62),
-    ("優化太差了，一進場就瘋狂閃退，根本沒辦法正常遊玩", False, 1.6, 0.0, 48),
-    ("伺服器極度不穩定，打到一半突然斷線，這品質令人失望", False, 12.4, 5.0, 51),
-    ("開中等設定還是狂掉幀，幀數暴跌超嚴重，希望快點修優化", False, 3.5, 0.0, 35),
-    ("對戰環境外掛太多了，舉報系統根本沒用，徹底勸退", False, 58.0, 15.0, 74),
-    ("晚上尖峰時段延遲超高，一直跳ping根本連不上伺服器", False, 18.0, 10.0, 33),
-    ("進遊戲黑屏卡死兩次，連教學關都過不去直接退費", False, 0.8, 0.0, 44),
-    ("匹配機制完全失衡，新手一直排到老手，體驗很差", False, 9.5, 10.0, 29),
-    ("著色器編譯異常，顯卡風扇狂轉還當機一次，太折磨了", False, 2.2, 0.0, 26),
-    ("武器與角色數值平衡糟糕，新角強度破格，希望下版削弱", False, 41.0, 360.0, 16),
-    ("玩法後期重複度略高有點無聊，偶爾上線解每日任務還可以", False, 27.5, 420.0, 9),
-    ("部分場景貼圖載入偏慢，但整體美術風格還是很有水準", False, 19.0, 480.0, 6),
-    ("畫面美術與光影建模非常精緻，內容豐富很值得推薦", True, 55.0, 540.0, 24),
-    ("跟朋友連線非常歡樂，整體手感流暢好玩，給個好評", True, 48.0, 720.0, 21)
-]
-
 # ==========================================
-# 3. 核心演算法、Steam 遊戲類型偵測與同類推薦
+# 3. 核心演算法、Steam API 即時抓取與統計檢定引擎
 # ==========================================
 def classify_lifecycle(hrs):
     if hrs <= 2.0:
-        return "1. 剛買就退坑 (≤2小時退款期)"
+        return "1. 黃金首兩小時棄坑 (≤2小時)"
     elif hrs <= 20.0:
         return "2. 玩沒幾天棄坑 (2~20小時)"
     return "3. 老玩家心寒 (>20小時)"
@@ -409,16 +336,17 @@ def highlight_keywords(text, aspect_name):
 
 @st.cache_data(ttl=3600)
 def get_game_details(appid):
-    """取得 Steam 遊戲的最新封面圖與官方遊戲類型標籤"""
+    """取得 Steam 遊戲的最新封面圖、官方類型標籤與是否免費"""
     if not str(appid).isdigit():
-        return {"header_image": None, "genres": []}
+        return {"header_image": None, "genres": [], "is_free": False}
     headers = {"User-Agent": "Mozilla/5.0"}
     header_url = None
     genres = []
+    is_free = False
     try:
         res = requests.get(
             f"https://store.steampowered.com/api/appdetails?appids={appid}&l=tchinese",
-            headers=headers, timeout=5
+            headers=headers, timeout=6
         )
         if res.status_code == 200:
             clean_txt = res.text.lstrip('\ufeff').strip()
@@ -426,6 +354,7 @@ def get_game_details(appid):
             if data.get("success") and data.get("data"):
                 info = data["data"]
                 header_url = info.get("header_image")
+                is_free = bool(info.get("is_free", False))
                 genres = [g.get("description", "") for g in info.get("genres", []) if g.get("description")]
     except Exception:
         pass
@@ -445,13 +374,12 @@ def get_game_details(appid):
             except Exception:
                 pass
 
-    return {"header_image": header_url, "genres": genres}
+    return {"header_image": header_url, "genres": genres, "is_free": is_free}
 
 def get_game_header_url(appid):
     return get_game_details(appid).get("header_image")
 
 def recommend_same_genre_games(appid, game_name="", top_k=3):
-    """依據目標遊戲的 Steam 類型標籤，自動推薦最相近的同類型競品"""
     aid = str(appid) if appid else ""
     details = get_game_details(aid) if aid.isdigit() else {"genres": []}
     target_genres = details.get("genres", [])
@@ -507,7 +435,7 @@ def smart_steam_search(term):
                 seen_ids.add(appid)
     try:
         url = f"https://store.steampowered.com/api/storesearch/?term={term_clean}&l=zh-tw&cc=TW"
-        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
         if res.status_code == 200:
             clean_txt = res.text.lstrip('\ufeff').strip()
             for item in json.loads(clean_txt).get("items", []):
@@ -519,114 +447,161 @@ def smart_steam_search(term):
         pass
     return results
 
-def fetch_steam_data(appid, target_count, churn_threshold_mins, progress_bar=None, status_text=None):
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"}
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+
+def _fetch_steam_raw_live(appid: str, target_count: int, min_days_ago: int = 14):
+    """
+    每次呼叫都直接向 Steam 官方 API 抓取最新真實評論（刻意不使用 st.cache_data，避免讀到舊快取），
+    過濾近期未沉澱評論，並提取原生驗證欄位。
+    回傳 (評論清單, 抓取紀錄 meta)。
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        "Referer": f"https://store.steampowered.com/app/{appid}/",
+        # 要求中間節點不要回傳快取內容
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache"
+    }
     reviews_dict = {}
-    for lang in ["tchinese", "schinese"]:
+    now_ts = time.time()
+    cutoff_ts = now_ts - (min_days_ago * 86400)
+    api_requests = 0
+    api_ok_pages = 0
+
+    # 先抓繁中與簡中；若不足 target_count 再以全語言補齊
+    for lang in ["tchinese", "schinese", "all"]:
         if len(reviews_dict) >= target_count:
             break
-        cursor, retry_fail = "*", 0
-        while len(reviews_dict) < target_count:
+        cursor = "*"
+        consecutive_fails = 0
+        max_pages = (target_count // 100) + 8
+
+        for _ in range(max_pages):
+            if len(reviews_dict) >= target_count:
+                break
+
             params = {
-                "json": 1, "filter": "recent", "language": lang,
-                "review_type": "all", "purchase_type": "all",
-                "num_per_page": 100, "cursor": cursor
+                "json": 1,
+                "filter": "recent",
+                "language": lang,
+                "review_type": "all",
+                "purchase_type": "all",
+                "num_per_page": 100,
+                "cursor": cursor
             }
+
             success, reviews, res_obj = False, [], {}
-            for _ in range(2):
+            for attempt in range(3):
                 try:
-                    resp = requests.get(f"https://store.steampowered.com/appreviews/{appid}", params=params, headers=headers, timeout=5)
+                    api_requests += 1
+                    resp = requests.get(
+                        f"https://store.steampowered.com/appreviews/{appid}",
+                        params=params,
+                        headers=headers,
+                        timeout=15
+                    )
                     if resp.status_code == 200:
                         clean_body = resp.text.lstrip('\ufeff').strip()
                         if clean_body.startswith("{"):
                             res_obj = json.loads(clean_body)
-                            reviews = res_obj.get("reviews", [])
-                            success = True
-                            break
+                            if res_obj.get("success") == 1:
+                                reviews = res_obj.get("reviews", [])
+                                success = True
+                                break
+                    # \u975e 200\uff08\u4f8b\u5982 429 \u8acb\u6c42\u904e\u591a\uff09\u6216\u5167\u5bb9\u7570\u5e38\u6642\uff0c\u7a0d\u7b49\u5f8c\u91cd\u8a66
+                    time.sleep(0.6 * (attempt + 1))
                 except Exception:
-                    time.sleep(0.5)
+                    time.sleep(0.6 * (attempt + 1))
+
             if not success or not reviews:
-                retry_fail += 1
-                if retry_fail >= 1:
+                consecutive_fails += 1
+                if consecutive_fails >= 2:
                     break
                 continue
+
+            consecutive_fails = 0
+            api_ok_pages += 1
             for r in reviews:
-                rid = str(r.get("recommendationid"))
-                if rid not in reviews_dict:
+                rid = str(r.get("recommendationid", ""))
+                txt = str(r.get("review", "")).strip()
+                ts_created = float(r.get("timestamp_created", 0))
+
+                # 排除抓取日前 N 天內剛寫的評論，避免因觀察期不足導致 ΔT 誤判為流失
+                if min_days_ago > 0 and ts_created > cutoff_ts:
+                    continue
+
+                if rid and rid not in reviews_dict and len(txt) >= 2:
                     author = r.get("author", {})
                     pt_forever = float(author.get("playtime_forever", 0))
                     pt_at_review = float(author.get("playtime_at_review", pt_forever))
+                    pt_2weeks = float(author.get("playtime_last_two_weeks", 0))
+                    last_played = float(author.get("last_played", 0))
                     post_mins = max(0.0, pt_forever - pt_at_review)
                     voted_up = bool(r.get("voted_up", False))
+                    refunded = bool(r.get("refunded", False))
+
                     reviews_dict[rid] = {
                         "review_id": rid,
-                        "text": str(r.get("review", "")),
+                        "text": txt,
                         "voted_up": voted_up,
-                        "timestamp_created": r.get("timestamp_created"),
+                        "refunded": refunded,
+                        "timestamp_created": ts_created,
                         "playtime_at_review_hrs": round(pt_at_review / 60.0, 1),
+                        "playtime_2weeks_mins": pt_2weeks,
+                        "days_since_last_played": round((now_ts - last_played) / 86400.0, 1) if last_played > 0 else np.nan,
                         "post_review_mins": post_mins,
-                        "votes_up": int(r.get("votes_up", 0)),
-                        "is_churned": (not voted_up) and (post_mins <= churn_threshold_mins)
+                        "votes_up": int(r.get("votes_up", 0))
                     }
+                    if len(reviews_dict) >= target_count:
+                        break
+
             new_cursor = res_obj.get("cursor")
             if not new_cursor or new_cursor == cursor:
                 break
             cursor = new_cursor
-            if progress_bar and status_text:
-                curr = min(len(reviews_dict), target_count)
-                progress_bar.progress(curr / target_count)
-                status_text.text(f"正在收集 Steam 玩家評論與遊玩時數... ({curr:,} / {target_count:,} 則)")
-            time.sleep(0.25)
+            time.sleep(0.2)
 
-    df = pd.DataFrame(list(reviews_dict.values()))
-    source_type = "live"
+    meta = {
+        "fetched_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "api_requests": api_requests,
+        "api_ok_pages": api_ok_pages,
+    }
+    return list(reviews_dict.values()), meta
 
+def fetch_steam_data(appid, target_count, churn_threshold_mins, min_days_ago=14, progress_bar=None, status_text=None):
+    if progress_bar and status_text:
+        progress_bar.progress(0.25)
+        status_text.text(f"正在即時連線 Steam 官方 API 擷取最新真實評論（排除近 {min_days_ago} 天內未沉澱樣本）...")
+
+    raw_list, meta = _fetch_steam_raw_live(str(appid), int(target_count), int(min_days_ago))
+
+    if progress_bar and status_text:
+        progress_bar.progress(0.85)
+        status_text.text(f"已取得 {len(raw_list):,} 則真實評論，正在計算行為流失指標...")
+
+    df = pd.DataFrame(raw_list)
     if df.empty:
-        source_type = "cached_benchmark"
-        rng = random.Random(int(appid) if str(appid).isdigit() else 42)
-        pool = GAME_SNAPSHOT_POOLS.get(str(appid), DEFAULT_SNAPSHOT_POOL)
-        dates = pd.date_range(end=pd.Timestamp.today(), periods=14)
-        demo_rows = []
-        weights = [max(3.0, (len(pool) - idx) ** 1.15) for idx in range(len(pool))]
-        if len(weights) >= 2:
-            weights[-2], weights[-1] = 16.0, 14.0
+        if progress_bar:
+            progress_bar.empty()
+        if status_text:
+            status_text.empty()
+        return pd.DataFrame(), "empty", meta
 
-        for i in range(target_count):
-            txt, is_up, b_hrs, b_post, b_votes = rng.choices(pool, weights=weights, k=1)[0]
-            j_hrs = max(0.3, round(b_hrs * rng.lognormvariate(0, 0.55), 1))
-            j_votes = max(0, int(b_votes * rng.lognormvariate(0, 0.7) + rng.randint(0, 5)))
-            if not is_up:
-                if b_post <= churn_threshold_mins:
-                    if rng.random() < 0.18:
-                        j_post = round(rng.uniform(churn_threshold_mins + 30, 540.0), 1)
-                    else:
-                        j_post = max(0.0, round(b_post * rng.uniform(0.3, 1.8) + rng.uniform(0, 15), 1))
-                else:
-                    if rng.random() < 0.22:
-                        j_post = 0.0 if churn_threshold_mins <= 0 else round(rng.uniform(0.0, churn_threshold_mins * 0.8), 1)
-                    else:
-                        j_post = max(0.0, round(b_post * rng.uniform(0.5, 1.6), 1))
-            else:
-                j_post = max(0.0, round(b_post * rng.uniform(0.5, 1.5), 1))
-
-            d = rng.choice(dates)
-            demo_rows.append({
-                "review_id": f"snap_{appid}_{i}",
-                "text": txt,
-                "voted_up": is_up,
-                "timestamp_created": int(d.timestamp()),
-                "playtime_at_review_hrs": j_hrs,
-                "post_review_mins": j_post,
-                "votes_up": j_votes,
-                "is_churned": (not is_up) and (j_post <= churn_threshold_mins)
-            })
-        df = pd.DataFrame(demo_rows)
-
+    df["is_churned"] = (~df["voted_up"].astype(bool)) & (df["post_review_mins"] <= churn_threshold_mins)
     df["timestamp_created"] = pd.to_numeric(df["timestamp_created"], errors="coerce")
     df = df.dropna(subset=["timestamp_created"])
     df["date"] = pd.to_datetime(df["timestamp_created"], unit="s", errors="coerce").dt.date
     df = df.dropna(subset=["date"]).head(target_count).reset_index(drop=True)
-    return df, source_type
+
+    if progress_bar and status_text:
+        progress_bar.progress(1.0)
+
+    meta["n_reviews"] = len(df)
+    meta["review_date_min"] = str(df["date"].min())
+    meta["review_date_max"] = str(df["date"].max())
+    return df, "live", meta
 
 def run_sentence_absa(df):
     results = []
@@ -675,8 +650,11 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
     neg_only = df_absa[df_absa["is_neg"]]
     g_churn = neg_only["is_churned_pain"].mean() if not neg_only.empty else 0.0
 
-    tot_n = len(df_reviews)
-    tot_churn = int(df_reviews["is_churned"].sum())
+    # 【關鍵修正】2×2 列聯表僅在「負評母體」內比較（邊罵邊玩 vs. 罵完退坑），避免混入好評放大 OR
+    neg_reviews = df_reviews[~df_reviews["voted_up"].astype(bool)]
+    tot_neg_n = len(neg_reviews)
+    tot_neg_churn = int(neg_reviews["is_churned"].sum())
+    num_aspects = len(ASPECT_KEYWORDS)
 
     rows = []
     for asp in ASPECT_KEYWORDS.keys():
@@ -688,11 +666,19 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
         c_cnt = int(sub["is_churned_pain"].sum())
         w_vol = sub["empathy_weight"].sum()
 
-        a, b = c_cnt, max(0, n_cnt - c_cnt)
-        c = max(0, tot_churn - a)
-        d = max(0, (tot_n - n_cnt) - c)
+        # 僅在負評樣本內建立 2×2 表
+        a = c_cnt
+        b = max(0, n_cnt - c_cnt)
+        c = max(0, tot_neg_churn - a)
+        d = max(0, (tot_neg_n - n_cnt) - c)
+
         or_val, ci_low, ci_high, p_val = calc_odds_ratio_ci_pvalue(a, b, c, d)
-        sig = f"{p_val:.3f} ***" if p_val < 0.001 else (f"{p_val:.3f} **" if p_val < 0.01 else (f"{p_val:.3f} *" if p_val < 0.05 else f"{p_val:.3f} (ns)"))
+        p_adj = min(1.0, p_val * num_aspects)  # Bonferroni 多重比較校正
+        sig = (
+            "< 0.001 ***" if p_adj < 0.001 else
+            (f"{p_adj:.3f} **" if p_adj < 0.01 else
+             (f"{p_adj:.3f} *" if p_adj < 0.05 else f"{p_adj:.3f} (ns)"))
+        )
 
         raw_neg_rate = n_cnt / m_cnt if m_cnt > 0 else 0.0
         s_neg = (n_cnt + prior_strength * g_neg) / (m_cnt + prior_strength)
@@ -707,9 +693,9 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
             "原始負評率 (%)": round(raw_neg_rate * 100, 1),
             "平滑負評率 (%)": round(s_neg * 100, 1),
             "平滑流失轉化率 (%)": round(s_churn * 100, 1),
-            "流失勝算比 (OR)": f"{or_val}x",
+            "負評內勝算比 (OR)": f"{or_val}x",
             "OR 95% 信賴區間": f"[{ci_low}, {ci_high}]",
-            "卡方檢定 p-value": sig,
+            "Bonferroni 校正 p": sig,
             "負評中位數時數 (hr)": round(med_pt, 1),
             "_or_num": or_val,
             "_ci_low": ci_low,
@@ -724,18 +710,21 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
     res["痛點衝擊指數 (PPI)"] = np.round((res["_raw"] / max_s) * 100, 1) if max_s > 0 else 0.0
     return res.sort_values("痛點衝擊指數 (PPI)", ascending=False).reset_index(drop=True)
 
-def build_ml_dataset(df_reviews, df_absa):
-    feat = pd.DataFrame(index=df_reviews.index)
-    feat["遊玩時數 (對數)"] = np.log1p(df_reviews["playtime_at_review_hrs"].clip(lower=0))
-    feat["他人按讚共鳴 (對數)"] = np.log1p(df_reviews["votes_up"].clip(lower=0))
-    feat["評論字數長度"] = df_reviews["text"].astype(str).str.len()
+def build_ml_dataset_neg_only(df_reviews, df_absa):
+    """僅針對負評樣本訓練，預測負評玩家是否實質退坑，杜絕負評標籤洩漏"""
+    neg_df = df_reviews[~df_reviews["voted_up"].astype(bool)].copy()
+    feat = pd.DataFrame(index=neg_df.index)
+    # 嚴格使用評論當下時數 playtime_at_review_hrs，絕不使用 playtime_forever
+    feat["評論時遊玩時數 (對數)"] = np.log1p(neg_df["playtime_at_review_hrs"].clip(lower=0))
+    feat["他人按讚共鳴 (對數)"] = np.log1p(neg_df["votes_up"].clip(lower=0))
+    feat["評論字數長度"] = neg_df["text"].astype(str).str.len()
 
     neg_absa = df_absa[df_absa["is_neg"]] if not df_absa.empty else pd.DataFrame(columns=["review_idx", "aspect"])
     for asp in ASPECT_KEYWORDS.keys():
         hit_idxs = set(neg_absa[neg_absa["aspect"] == asp]["review_idx"].tolist())
-        feat[f"遇到痛點：{asp}"] = [1.0 if i in hit_idxs else 0.0 for i in df_reviews.index]
+        feat[f"遇到痛點：{asp}"] = [1.0 if i in hit_idxs else 0.0 for i in neg_df.index]
 
-    y = df_reviews["is_churned"].astype(int).values
+    y = neg_df["is_churned"].astype(int).values
     return feat.fillna(0.0), y
 
 def run_sensitivity_kendall_w(df_reviews, prior_strength):
@@ -768,9 +757,9 @@ def run_sensitivity_kendall_w(df_reviews, prior_strength):
     w_val = (12.0 * s_val) / (m ** 2 * (k ** 3 - k)) if k > 1 else 1.0
     return pd.DataFrame(trend_records), round(min(1.0, max(0.0, w_val)), 4)
 
-def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, refund_cnt, churn_mins, ppi_df):
+def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, early_churn_cnt, churn_mins, ppi_df):
     top1 = ppi_df.iloc[0]
-    cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "流失勝算比 (OR)", "卡方檢定 p-value", "痛點衝擊指數 (PPI)"]
+    cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "Bonferroni 校正 p", "痛點衝擊指數 (PPI)"]
     sub_tbl = ppi_df[cols]
     try:
         md_table = sub_tbl.to_markdown(index=False)
@@ -783,17 +772,17 @@ def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, refund_
     lines = [
         f"# Steam 遊戲體檢報告：{game_name}",
         "",
-        "## 1. 核心指標摘要",
+        "## 1. 核心指標摘要（100% Steam 官方 API 即時真實數據）",
         f"- **分析評論總數**：{total_n:,} 則",
         f"- **整體負評比例**：{neg_ratio:.1f}%",
-        f"- **罵完真的退坑比例 (評論後遊玩 ≤ {churn_mins} 分鐘)**：{churn_in_neg:.1f}%",
-        f"- **2 小時內退款高風險人數**：{refund_cnt} 人",
+        f"- **負評後實質流失比例 (評論後遊玩 ≤ {churn_mins} 分鐘)**：{churn_in_neg:.1f}%",
+        f"- **首兩小時負評流失人數 (遊玩 ≤ 2.0 hr)**：{early_churn_cnt} 人",
         "",
-        "## 2. 痛點修復急迫度與統計檢定表",
+        "## 2. 痛點修復急迫度與統計檢定表（負評母體內檢定）",
         md_table,
         "",
         "## 3. 優先修復建議",
-        f"- **第一優先（緊急熱修）**：【{top1['痛點屬性']}】（急迫度 {top1['痛點衝擊指數 (PPI)']} 分｜退坑風險倍數 {top1['流失勝算比 (OR)']}｜中位數遊玩時數 {top1['負評中位數時數 (hr)']} 小時）。"
+        f"- **第一優先（緊急熱修）**：【{top1['痛點屬性']}】（急迫度 {top1['痛點衝擊指數 (PPI)']} 分｜負評內勝算比 {top1['負評內勝算比 (OR)']}｜中位數遊玩時數 {top1['負評中位數時數 (hr)']} 小時）。"
     ]
     return "\n".join(lines)
 
@@ -803,27 +792,58 @@ def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, refund_
 for key, default in [
     ("data_ready", False), ("df_reviews", None), ("source_type", ""),
     ("selected_name", ""), ("selected_appid", ""),
-    ("pk_df", None), ("pk_name", ""), ("pk_appid", ""), ("pk_enabled", True)
+    ("pk_df", None), ("pk_name", ""), ("pk_appid", ""), ("pk_enabled", True),
+    ("fetch_error", ""), ("pk_warning", ""),
+    ("fetch_meta", None), ("pk_fetch_meta", None), ("fetch_params", None), ("last_request", None),
+    ("refresh_requested", False)
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
 
-def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, use_pk=True):
+def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, min_days_ago=14, use_pk=True):
+    """每次呼叫都重新向 Steam API 抓取最新評論（不讀任何快取或本地檔案）"""
+    st.session_state["fetch_error"] = ""
+    st.session_state["pk_warning"] = ""
+    # 記住這次要求的遊戲組合，供「重新抓取最新資料」按鈕使用
+    st.session_state["last_request"] = {
+        "main_appid": main_appid, "main_name": main_name,
+        "pk_appid": pk_appid, "pk_name": pk_name, "use_pk": use_pk
+    }
     p_bar = st.progress(0)
     s_txt = st.empty()
-    df_main, src_type = fetch_steam_data(main_appid, n_cnt, c_mins, p_bar, s_txt)
+    df_main, src_type, meta_main = fetch_steam_data(main_appid, n_cnt, c_mins, min_days_ago, p_bar, s_txt)
     p_bar.empty()
     s_txt.empty()
+
+    if df_main.empty:
+        st.session_state["fetch_error"] = (
+            f"無法從 Steam 官方 API 取得 {main_name} ({main_appid}) 的評論資料"
+            f"（共送出 {meta_main['api_requests']} 次請求）。請確認 AppID 是否正確、"
+            f"或把「排除近 N 天內的評論」調小後再試；系統不會改用舊資料或假資料。"
+        )
+        st.session_state["data_ready"] = False
+        return
+
     st.session_state["df_reviews"] = df_main
     st.session_state["source_type"] = src_type
     st.session_state["selected_name"] = main_name
     st.session_state["selected_appid"] = main_appid
+    st.session_state["fetch_meta"] = meta_main
+    st.session_state["fetch_params"] = {"n": int(n_cnt), "min_days_ago": int(min_days_ago)}
     st.session_state["pk_enabled"] = bool(use_pk and pk_appid)
+    st.session_state["pk_fetch_meta"] = None
+
     if use_pk and pk_appid:
-        df_comp, _ = fetch_steam_data(pk_appid, n_cnt, c_mins)
-        st.session_state["pk_df"] = df_comp
-        st.session_state["pk_name"] = pk_name
-        st.session_state["pk_appid"] = pk_appid
+        df_comp, _, meta_pk = fetch_steam_data(pk_appid, n_cnt, c_mins, min_days_ago)
+        if not df_comp.empty:
+            st.session_state["pk_df"] = df_comp
+            st.session_state["pk_name"] = pk_name
+            st.session_state["pk_appid"] = pk_appid
+            st.session_state["pk_fetch_meta"] = meta_pk
+        else:
+            st.session_state["pk_df"] = None
+            st.session_state["pk_enabled"] = False
+            st.session_state["pk_warning"] = f"對照組 {pk_name} ({pk_appid}) 這次沒有從 Steam API 抓到評論，已暫時改為單款遊戲模式。"
     else:
         st.session_state["pk_df"] = None
         st.session_state["pk_name"] = ""
@@ -871,25 +891,19 @@ with st.sidebar:
         target_count = st.slider("分析評論數量 (N)", 100, 1200, 400, 100)
         churn_mins = st.slider("判定「真的退坑」門檻 ΔT (分鐘)", 0, 180, 60, 15,
                                help="留負評後，如果後續新增遊玩時間不超過這個分鐘數，就判定為實質退坑")
+        min_days_ago = st.slider("排除近 N 天內剛寫的評論 (防時間截斷)", 0, 60, 14, 7,
+                                 help="排除剛發表還沒時間累積後續時數的新評論，避免 ΔT 誤判為流失")
         prior_c = st.slider("貝葉斯小樣本平滑強度 (C)", 0, 20, 10, 2,
                             help="防止冷門屬性因為樣本太少而衝到 100% 負評")
-        uploaded_csv = st.file_uploader("上傳本地評論 CSV 檔", type=["csv"])
-
-if uploaded_csv is not None:
-    df_up = pd.read_csv(uploaded_csv)
-    if "votes_up" not in df_up.columns:
-        df_up["votes_up"] = 0
-    if "date" not in df_up.columns:
-        df_up["date"] = pd.Timestamp.today().date()
-    st.session_state["df_reviews"] = df_up
-    st.session_state["source_type"] = "uploaded_csv"
-    st.session_state["selected_name"] = f"自訂資料集 ({uploaded_csv.name})"
-    st.session_state["selected_appid"] = "custom"
-    st.session_state["pk_enabled"] = False
-    st.session_state["data_ready"] = True
+        st.caption("資料來源固定為 Steam 官方 API 即時抓取；已移除本地 CSV 上傳，確保每次分析都是最新線上數據。")
 
 if sb_run and sb_appid1:
-    load_game_pair(sb_appid1, sb_name1, sb_appid2, sb_name2, target_count, churn_mins, use_pk=sb_pk_on)
+    load_game_pair(sb_appid1, sb_name1, sb_appid2, sb_name2, target_count, churn_mins, min_days_ago=min_days_ago, use_pk=sb_pk_on)
+
+if st.session_state["fetch_error"]:
+    st.error(st.session_state["fetch_error"])
+if st.session_state["pk_warning"]:
+    st.warning(st.session_state["pk_warning"])
 
 # ==========================================
 # 6. 首頁畫面：自由選擇遊戲 ＋ 同類型競品自動推薦
@@ -898,7 +912,7 @@ if not st.session_state["data_ready"]:
     st.markdown("""
     <div class="picker-header">
         <div style="font-size:19px;font-weight:800;color:#ffffff;margin-bottom:4px;">第一步：選擇你想體檢與比較的 Steam 遊戲</div>
-        <div style="font-size:13.5px;color:#b8cde0;">先在左側選出「遊戲 A」，系統會自動偵測它的 Steam 遊戲類型，並在下方推薦<strong>同類型的競品遊戲</strong>讓你一鍵比較。</div>
+        <div style="font-size:13.5px;color:#b8cde0;">先在左側選出「遊戲 A」（建議優先選擇付費買斷制大作如《黑神話：悟空》或《幻獸帕魯》），系統會即時向 Steam API 擷取真實評論與遊玩時數。</div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -952,11 +966,11 @@ if not st.session_state["data_ready"]:
             st.info("目前已切換為「單款遊戲深度體檢」模式，若想進行雙遊戲比較，勾選上方選項即可。")
 
     st.write("")
-    btn_label = f"開始體檢並比較：{h_name1} vs. {h_name2}" if (home_pk_on and h_appid2) else f"開始體檢：{h_name1}"
+    btn_label = f"即時抓取真實資料並比較：{h_name1} vs. {h_name2}" if (home_pk_on and h_appid2) else f"即時抓取真實資料並體檢：{h_name1}"
     if st.button(btn_label, type="primary", use_container_width=True, key="home_start_btn"):
         if h_appid1:
-            load_game_pair(h_appid1, h_name1, h_appid2, h_name2, target_count, churn_mins, use_pk=home_pk_on)
-            st.rerun()
+            load_game_pair(h_appid1, h_name1, h_appid2, h_name2, target_count, churn_mins, min_days_ago=min_days_ago, use_pk=home_pk_on)
+            st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
         else:
             st.warning("請先在左側輸入有效的 Steam 遊戲名稱或 AppID。")
 
@@ -964,7 +978,7 @@ if not st.session_state["data_ready"]:
     recs, detected_genres = recommend_same_genre_games(h_appid1, h_name1, top_k=3)
     genre_label = " / ".join(detected_genres[:3]) if detected_genres else "同類型熱門"
     st.markdown(f"#### 為《{h_name1 or '目標遊戲'}》推薦的「同類型競品」一鍵比較")
-    st.caption(f"系統已自動比對 Steam 官方遊戲類型（**{genre_label}**），點擊下方任一款同類對手即可直接進入雙遊戲雷達圖對比：")
+    st.caption(f"系統已自動比對 Steam 官方遊戲類型（**{genre_label}**），點擊下方任一款同類對手即可即時抓取真實資料進行對比：")
 
     rec_cols = st.columns(3)
     for idx, peer in enumerate(recs):
@@ -974,55 +988,88 @@ if not st.session_state["data_ready"]:
             if st.button(btn_text, use_container_width=True, key=f"rec_same_genre_{idx}_{peer['appid']}"):
                 target_a_id = h_appid1 or "2358720"
                 target_a_name = h_name1 or "Black Myth: Wukong (黑神話：悟空)"
-                load_game_pair(target_a_id, target_a_name, peer["appid"], peer["name"], target_count, churn_mins, use_pk=True)
-                st.rerun()
+                load_game_pair(target_a_id, target_a_name, peer["appid"], peer["name"], target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
+                st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
 
     st.write("")
-    with st.expander("查看其他熱門「同類型」示範組（射擊／生存／運動）", expanded=False):
+    with st.expander("查看其他熱門「同類型」示範組（生存／射擊／運動）", expanded=False):
         g_col1, g_col2, g_col3 = st.columns(3)
-        if g_col1.button("PUBG vs Apex Legends\n（同屬：多人大逃殺射擊）", use_container_width=True, key="preset_fps"):
-            load_game_pair("578080", "PUBG: BATTLEGROUNDS (絕地求生)", "1172470", "Apex Legends", target_count, churn_mins, use_pk=True)
-            st.rerun()
-        if g_col2.button("幻獸帕魯 vs 方舟：生存飛升\n（同屬：開放世界生存建造）", use_container_width=True, key="preset_surv"):
-            load_game_pair("1623730", "Palworld (幻獸帕魯)", "2399830", "ARK: Survival Ascended (方舟：生存飛升)", target_count, churn_mins, use_pk=True)
-            st.rerun()
+        if g_col1.button("幻獸帕魯 vs 方舟：生存飛升\n（同屬：開放世界生存建造）", use_container_width=True, key="preset_surv"):
+            load_game_pair("1623730", "Palworld (幻獸帕魯)", "2399830", "ARK: Survival Ascended (方舟：生存飛升)", target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
+            st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
+        if g_col2.button("PUBG vs Apex Legends\n（同屬：免費制多人大逃殺射擊）", use_container_width=True, key="preset_fps"):
+            load_game_pair("578080", "PUBG: BATTLEGROUNDS (絕地求生)", "1172470", "Apex Legends", target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
+            st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
         if g_col3.button("NBA 2K25 vs EA SPORTS FC 25\n（同屬：年度運動競技模擬）", use_container_width=True, key="preset_sport"):
-            load_game_pair("2878980", "NBA 2K25", "2669320", "EA SPORTS FC 25", target_count, churn_mins, use_pk=True)
-            st.rerun()
+            load_game_pair("2878980", "NBA 2K25", "2669320", "EA SPORTS FC 25", target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
+            st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
 
 # ==========================================
 # 7. 分析結果儀表板（4 大核心分頁）
 # ==========================================
 else:
+    # 「重新抓取最新資料」：在任何計算之前，先依目前參數重新向 Steam API 抓取
+    if st.session_state.get("refresh_requested"):
+        st.session_state["refresh_requested"] = False
+        req = st.session_state.get("last_request")
+        if req:
+            load_game_pair(req["main_appid"], req["main_name"], req["pk_appid"], req["pk_name"],
+                           target_count, churn_mins, min_days_ago=min_days_ago, use_pk=req["use_pk"])
+            st.rerun()
+
     df_reviews = st.session_state["df_reviews"].copy()
     df_reviews["is_churned"] = (~df_reviews["voted_up"].astype(bool)) & (df_reviews["post_review_mins"] <= churn_mins)
 
     selected_name = st.session_state["selected_name"]
     selected_appid = st.session_state["selected_appid"]
+    game_meta = get_game_details(selected_appid)
+    is_free_game = game_meta.get("is_free", False) or (str(selected_appid) in ["578080", "1172470", "730"])
 
     df_absa, kw_hits = run_sentence_absa(df_reviews)
     ppi_df = calculate_ppi(df_reviews, df_absa, prior_strength=float(prior_c))
 
     total_n = len(df_reviews)
-    neg_df = df_reviews[~df_reviews["voted_up"]]
+    neg_df = df_reviews[~df_reviews["voted_up"].astype(bool)]
     neg_ratio = (len(neg_df) / total_n) * 100 if total_n > 0 else 0.0
     churn_in_neg = (neg_df["is_churned"].sum() / len(neg_df) * 100) if len(neg_df) > 0 else 0.0
-    refund_cnt = len(neg_df[(neg_df["is_churned"]) & (neg_df["playtime_at_review_hrs"] <= 2.0)])
+    early_churn_cnt = len(neg_df[(neg_df["is_churned"]) & (neg_df["playtime_at_review_hrs"] <= 2.0)])
+    refunded_api_cnt = int(df_reviews["refunded"].sum()) if "refunded" in df_reviews.columns else 0
 
-    X_df, y_arr = build_ml_dataset(df_reviews, df_absa)
+    # 【關鍵修正】僅在負評樣本內訓練機器學習模型，消除負評標籤洩漏
+    X_df, y_arr = build_ml_dataset_neg_only(df_reviews, df_absa)
     unique_classes, counts = np.unique(y_arr, return_counts=True)
-    ml_ready = (len(unique_classes) == 2 and counts.min() >= 5 and len(X_df) >= 30)
-    lr_pipe, rf_clf, X_te, y_te = None, None, None, None
+    ml_ready = (len(unique_classes) == 2 and counts.min() >= 5 and len(X_df) >= 25)
+    lr_pipe, rf_clf, dummy_clf, X_te, y_te = None, None, None, None, None
+    cv_summary = {}
+
     if ml_ready:
         X_tr, X_te, y_tr, y_te = train_test_split(X_df, y_arr, test_size=0.25, random_state=42, stratify=y_arr)
+        dummy_clf = DummyClassifier(strategy="most_frequent")
         lr_pipe = Pipeline([("scaler", StandardScaler()), ("clf", LogisticRegression(max_iter=500, class_weight="balanced", random_state=42))])
         rf_clf = RandomForestClassifier(n_estimators=120, max_depth=5, class_weight="balanced", random_state=42)
+
+        dummy_clf.fit(X_tr, y_tr)
         lr_pipe.fit(X_tr, y_tr)
         rf_clf.fit(X_tr, y_tr)
 
+        n_splits = min(5, int(counts.min()))
+        if n_splits >= 3:
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+            rf_cv = cross_validate(rf_clf, X_df, y_arr, cv=skf, scoring=["roc_auc", "accuracy", "f1"])
+            lr_cv = cross_validate(lr_pipe, X_df, y_arr, cv=skf, scoring=["roc_auc", "accuracy", "f1"])
+            cv_summary = {
+                "folds": n_splits,
+                "rf_auc_mean": rf_cv["test_roc_auc"].mean(),
+                "rf_auc_std": rf_cv["test_roc_auc"].std(),
+                "rf_acc_mean": rf_cv["test_accuracy"].mean(),
+                "rf_f1_mean": rf_cv["test_f1"].mean(),
+                "lr_auc_mean": lr_cv["test_roc_auc"].mean(),
+                "lr_auc_std": lr_cv["test_roc_auc"].std(),
+            }
+
     col_img, col_info = st.columns([1.1, 2.9])
     with col_img:
-        header_url = get_game_header_url(selected_appid)
+        header_url = game_meta.get("header_image")
         if header_url:
             st.image(header_url, use_container_width=True)
         else:
@@ -1032,18 +1079,32 @@ else:
         top_r1, top_r2 = st.columns([2.6, 1.0])
         with top_r1:
             st.subheader(f"目前主要遊戲：{selected_name}")
+            f_meta = st.session_state.get("fetch_meta") or {}
+            f_params = st.session_state.get("fetch_params") or {}
+            st.caption(
+                f"🟢 資料來源：Steam 官方 API 即時抓取｜抓取時間：{f_meta.get('fetched_at', '—')}（台北時間）｜"
+                f"API 請求 {f_meta.get('api_requests', 0)} 次｜評論日期 {f_meta.get('review_date_min', '—')} ～ {f_meta.get('review_date_max', '—')}｜"
+                f"已排除近 {f_params.get('min_days_ago', min_days_ago)} 天內未沉澱評論"
+            )
+            pk_meta = st.session_state.get("pk_fetch_meta")
+            if st.session_state.get("pk_enabled") and pk_meta:
+                st.caption(f"🔴 對照組 {st.session_state['pk_name']}：抓取時間 {pk_meta.get('fetched_at', '—')}｜{pk_meta.get('n_reviews', 0):,} 則評論")
+            if f_params and (f_params.get("n") != int(target_count) or f_params.get("min_days_ago") != int(min_days_ago)):
+                st.warning("你已調整「評論數量」或「排除天數」，按右側「重新抓取最新資料」才會用新參數向 Steam 重新抓取。")
         with top_r2:
+            st.button("重新抓取最新資料", type="primary", use_container_width=True,
+                      on_click=lambda: st.session_state.update(refresh_requested=True))
             if st.button("重選／更換比較遊戲", use_container_width=True):
                 st.session_state["data_ready"] = False
                 st.rerun()
 
         dl1, dl2 = st.columns(2)
         with dl1:
-            st.download_button("下載原始評論資料 (.csv)", data=df_reviews.to_csv(index=False).encode("utf-8-sig"),
-                               file_name=f"steam_data_{selected_appid}.csv", mime="text/csv", use_container_width=True)
+            st.download_button("下載真實評論資料 (.csv)", data=df_reviews.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"steam_real_data_{selected_appid}.csv", mime="text/csv", use_container_width=True)
         with dl2:
             if not ppi_df.empty:
-                md_brief = generate_markdown_brief(selected_name, total_n, neg_ratio, churn_in_neg, refund_cnt, churn_mins, ppi_df)
+                md_brief = generate_markdown_brief(selected_name, total_n, neg_ratio, churn_in_neg, early_churn_cnt, churn_mins, ppi_df)
                 st.download_button("匯出體檢報告 (.md)", data=md_brief.encode("utf-8"),
                                    file_name=f"steam_report_{selected_appid}.md", mime="text/markdown", use_container_width=True)
 
@@ -1056,20 +1117,22 @@ else:
         <div class="verdict-box">
             <div class="verdict-title">體檢結論：頭號退坑主因【{top1_name}】</div>
             <div class="verdict-body">
-                玩家最常反映「<strong>{top1_plain}</strong>」，退坑風險為一般玩家的 <strong>{top1['流失勝算比 (OR)']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），建議列為最優先修復項目。
+                玩家最常反映「<strong>{top1_plain}</strong>」，在負評群體中的退坑勝算比為 <strong>{top1['負評內勝算比 (OR)']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），建議列為最優先修復項目。
             </div>
         </div>
         """, unsafe_allow_html=True)
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        st.markdown(f'<div class="kpi-card"><div class="kpi-title">有效分析評論</div><div class="kpi-value" style="color:#66c0f4;">{total_n:,} 則</div><div class="kpi-desc">已自動過濾重複與亂碼</div></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="kpi-card"><div class="kpi-title">有效分析評論</div><div class="kpi-value" style="color:#66c0f4;">{total_n:,} 則</div><div class="kpi-desc">100% Steam API 真實樣本</div></div>', unsafe_allow_html=True)
     with k2:
         st.markdown(f'<div class="kpi-card"><div class="kpi-title">整體不推薦比例</div><div class="kpi-value" style="color:#ffa15a;">{neg_ratio:.1f}%</div><div class="kpi-desc">共抓出 {len(neg_df):,} 則負面評論</div></div>', unsafe_allow_html=True)
     with k3:
-        st.markdown(f'<div class="kpi-card"><div class="kpi-title">罵完真的退坑比例</div><div class="kpi-value" style="color:#ff4b4b;">{churn_in_neg:.1f}%</div><div class="kpi-desc">留負評後幾乎沒再開過遊戲</div></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="kpi-card"><div class="kpi-title">負評後實質流失率</div><div class="kpi-value" style="color:#ff4b4b;">{churn_in_neg:.1f}%</div><div class="kpi-desc">負評後新增遊玩 ≤ {churn_mins} 分鐘</div></div>', unsafe_allow_html=True)
     with k4:
-        st.markdown(f'<div class="kpi-card"><div class="kpi-title">2 小時內退款高風險</div><div class="kpi-value" style="color:#4ecdc4;">{refund_cnt} 人</div><div class="kpi-desc">剛買就退坑，直接損失營收</div></div>', unsafe_allow_html=True)
+        k4_title = "首兩小時新手流失" if is_free_game else "2 小時內退款高風險"
+        k4_desc = f"佔樣本 {early_churn_cnt/total_n*100:.1f}%（浪費獲客成本）" if is_free_game else f"API 標記已退款：{refunded_api_cnt} 人"
+        st.markdown(f'<div class="kpi-card"><div class="kpi-title">{k4_title}</div><div class="kpi-value" style="color:#4ecdc4;">{early_churn_cnt} 人</div><div class="kpi-desc">{k4_desc}</div></div>', unsafe_allow_html=True)
 
     st.write("")
 
@@ -1127,7 +1190,7 @@ else:
               <div class="action-card" style="border-top: 4px solid #ff4b4b;">
                 <h4 style="color:#ff6b6b;">P0 第一優先：馬上緊急修復</h4>
                 <p><strong>鎖定問題：{top1['痛點屬性']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} 分）</p>
-                <p>遇到這個問題的玩家，中位數只玩了 <strong>{top1['負評中位數時數 (hr)']} 小時</strong>就寫負評，最容易引發剛買就退款的雪崩效應，建議研發團隊立刻優先搶修。</p>
+                <p>遇到這個問題的玩家，中位數只玩了 <strong>{top1['負評中位數時數 (hr)']} 小時</strong>就寫負評，最容易引發首兩小時流失效應，建議研發團隊立刻優先搶修。</p>
               </div>
               <div class="action-card" style="border-top: 4px solid #ffa15a;">
                 <h4 style="color:#ffa15a;">P1 第二優先：近期版本改善</h4>
@@ -1166,8 +1229,8 @@ else:
         with tabs[1]:
             st.markdown("""
             <div class="explain-strip">
-                <strong>為什麼要看遊玩時數？</strong> Steam 規定「購買 14 天內且遊玩未滿 2 小時」可無條件退款。<br>
-                透過這兩張圖，遊戲公司可以一眼看出：哪些問題會害玩家<strong>剛買就退款（紅色）</strong>，哪些問題則是<strong>讓老玩家慢慢心寒（綠色）</strong>。
+                <strong>為什麼要看遊玩時數？</strong> 遊玩未滿 2 小時是玩家決定是否退費或首日棄坑的黃金關鍵期。<br>
+                透過這兩張圖，遊戲公司可以一眼看出：哪些問題會害玩家<strong>剛進場就流失（紅色）</strong>，哪些問題則是<strong>讓老玩家慢慢心寒（綠色）</strong>。
             </div>
             """, unsafe_allow_html=True)
 
@@ -1180,7 +1243,7 @@ else:
                     fig_lc = px.bar(
                         lc_group, x="問題分類", y="退坑玩家人數", color="退坑階段", barmode="stack",
                         color_discrete_map={
-                            "1. 剛買就退坑 (≤2小時退款期)": "#ff4b4b",
+                            "1. 黃金首兩小時棄坑 (≤2小時)": "#ff4b4b",
                             "2. 玩沒幾天棄坑 (2~20小時)": "#ffa15a",
                             "3. 老玩家心寒 (>20小時)": "#4ecdc4"
                         },
@@ -1196,10 +1259,10 @@ else:
                     fig_box = px.box(
                         neg_absa_eda, x="寫負評時玩了幾小時", y="問題分類", color="問題分類",
                         log_x=True, template="plotly_dark",
-                        title="負評玩家都玩了多久才受不了（紅虛線＝2 小時退款門檻）"
+                        title="負評玩家都玩了多久才受不了（紅虛線＝2 小時黃金體驗門檻）"
                     )
                     fig_box.add_vline(x=2.0, line_dash="dash", line_color="#ff4b4b",
-                                      annotation_text="Steam 2小時退款紅線", annotation_position="top right")
+                                      annotation_text="2小時黃金體驗紅線", annotation_position="top right")
                     fig_box.update_layout(showlegend=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)",
                                           yaxis_title="", height=370)
                     st.plotly_chart(fig_box, use_container_width=True)
@@ -1223,7 +1286,7 @@ else:
         with tabs[2]:
             st.markdown("""
             <div class="explain-strip">
-                <strong>同類型競品對比：</strong> 將兩款同類型遊戲的五大弱點疊在同一張雷達圖上；越靠外圈的地方代表那方面的退坑災情越嚴重，能直接看出競爭對手的強項與弱項。
+                <strong>同類型競品對比：</strong> 將兩款同類型遊戲的五大弱點疊在同一張雷達圖上；越靠外圈的地方代表那方面的相對痛點指數越高，能直接看出競爭對手的強項與弱項。
             </div>
             """, unsafe_allow_html=True)
 
@@ -1268,15 +1331,15 @@ else:
             else:
                 st.info("目前為單款遊戲體檢模式。請點擊上方「重選／更換比較遊戲」或在左側開啟「開啟雙遊戲 PK 比較」選擇同類型對手即可對決。")
 
-        # --- TAB 4: 資料科學與統計驗證（附每張圖的白話解讀） ---
+        # --- TAB 4: 資料科學與統計驗證 ---
         with tabs[3]:
             st.markdown("""
             <div class="explain-strip">
-                <strong>這頁在驗證什麼？</strong> 前幾頁的排行榜與結論不是憑感覺排出來的，本頁透過<strong>統計檢定、機器學習模型與參數穩定度測試</strong>，證明這些痛點確實會顯著提高退坑風險，且排名相當可靠。
+                <strong>嚴謹統計與建模驗證：</strong> 本頁僅針對<strong>負評玩家母體（N = {len(neg_df)}）</strong>進行勝算比（OR）與監督式學習預測，排除好評混入造成的偏誤，並與多數類基準線（Baseline）及 5-Fold 交叉驗證進行對照。
             </div>
             """, unsafe_allow_html=True)
 
-            st.markdown("#### 1. 統計推論：這些問題「真的」會害玩家更容易退坑嗎？")
+            st.markdown("#### 1. 負評母體統計推論：哪個痛點最容易讓負評玩家徹底退坑？")
             s1, s2 = st.columns(2)
             with s1:
                 f_df = ppi_df.sort_values("_or_num", ascending=True).copy()
@@ -1290,20 +1353,20 @@ else:
                         arrayminus=(f_df["_or_num"] - f_df["_ci_low"]).clip(lower=0),
                         color="#c7d5e0", thickness=2
                     ),
-                    hovertemplate="<b>%{y}</b><br>Odds Ratio: %{x:.2f}x<extra></extra>"
+                    hovertemplate="<b>%{y}</b><br>負評內 OR: %{x:.2f}x<extra></extra>"
                 ))
                 fig_forest.add_vline(x=1.0, line_dash="dash", line_color="#ffa15a",
                                      annotation_text="基準線 OR = 1.0", annotation_position="bottom right")
                 fig_forest.update_layout(
                     xaxis_type="log", template="plotly_dark",
-                    title="流失勝算比 (Odds Ratio) 95% CI 森林圖（對數軸）",
-                    xaxis_title="Odds Ratio (>1 代表顯著增加退坑風險)", yaxis_title="",
+                    title="負評母體流失勝算比 (OR) 95% CI 森林圖",
+                    xaxis_title="Odds Ratio (>1 代表在負評中顯著增加流失風險)", yaxis_title="",
                     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)", height=340
                 )
                 st.plotly_chart(fig_forest, use_container_width=True)
                 st.markdown("""
                 <div class="chart-note">
-                    <strong>怎麼看這張圖：</strong> 橘色虛線（1.0）代表「沒影響」。<strong>紅點越靠右邊</strong>，代表遇到這個問題的玩家越容易退坑（例如 5 代表退坑風險是一般人的 5 倍）；左右的細橫線是 95% 誤差範圍，整條都在虛線右側即具統計顯著性。
+                    <strong>怎麼看這張圖：</strong> 對照組嚴格限定為「其他負評玩家」。<strong>紅點越靠右邊且誤差線未跨過 1.0</strong>，代表遇到該痛點的玩家比一般抱怨玩家更容易徹底退坑；綠點小於 1.0 則多為高黏著老玩家的深度抱怨。
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -1317,31 +1380,42 @@ else:
                 st.plotly_chart(fig_bayes, use_container_width=True)
                 st.markdown("""
                 <div class="chart-note">
-                    <strong>怎麼看這張圖：</strong> 若某個分類只有極少數人提到（例如 2 則全是負評），直接算負評率會衝到 100% 造成失真。<strong>藍色柱子</strong>是經過貝葉斯平滑修正後的數值，可避免小樣本誤判，讓各項目公平比較。
+                    <strong>怎麼看這張圖：</strong> 若某個分類只有極少數人提到，直接算負評率會衝到 100% 造成失真。<strong>藍色柱子</strong>是經過貝葉斯平滑修正後的數值，可避免小樣本誤判，讓各項目公平比較。
                 </div>
                 """, unsafe_allow_html=True)
 
-            show_cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "流失勝算比 (OR)", "OR 95% 信賴區間", "卡方檢定 p-value", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
+            show_cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "OR 95% 信賴區間", "Bonferroni 校正 p", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
             st.dataframe(ppi_df[show_cols], use_container_width=True, hide_index=True)
-            st.caption("註：卡方檢定 p-value 旁的星號（* / ** / ***）代表統計顯著程度，星號越多表示該痛點與玩家退坑的關聯越不可能是巧合。")
+            st.caption("註：2×2 列聯表僅在負評樣本內建立（排除好評混入），p-value 已採 Bonferroni 多重比較校正（×5 維度）。")
 
             st.divider()
-            st.markdown("#### 2. 機器學習驗證：AI 能不能靠這些痛點準確預測玩家退坑？")
+            st.markdown("#### 2. 負評母體機器學習驗證（含多數類 Baseline 與交叉驗證）")
             if ml_ready:
+                dummy_pred = dummy_clf.predict(X_te)
                 lr_prob = lr_pipe.predict_proba(X_te)[:, 1]
                 rf_prob = rf_clf.predict_proba(X_te)[:, 1]
                 rf_pred = rf_clf.predict(X_te)
 
+                base_acc = accuracy_score(y_te, dummy_pred)
                 lr_auc = roc_auc_score(y_te, lr_prob)
                 rf_auc = roc_auc_score(y_te, rf_prob)
                 rf_acc = accuracy_score(y_te, rf_pred)
                 rf_f1 = f1_score(y_te, rf_pred, zero_division=0)
 
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Random Forest AUC", f"{rf_auc:.3f}")
-                m2.metric("Logistic Regression AUC", f"{lr_auc:.3f}")
-                m3.metric("測試集準確率 (Accuracy)", f"{rf_acc*100:.1f}%")
-                m4.metric("流失預測 F1-Score", f"{rf_f1:.3f}")
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("多數類基準線 (Baseline)", f"{base_acc*100:.1f}%")
+                m2.metric("Random Forest AUC", f"{rf_auc:.3f}")
+                m3.metric("Logistic Reg AUC", f"{lr_auc:.3f}")
+                m4.metric("RF 測試集準確率", f"{rf_acc*100:.1f}%", delta=f"+{(rf_acc-base_acc)*100:.1f}% vs 基準")
+                m5.metric("RF 流失預測 F1", f"{rf_f1:.3f}")
+
+                if cv_summary:
+                    st.caption(
+                        f"📊 **{cv_summary['folds']}-Fold 分層交叉驗證（負評樣本 N = {len(X_df)}）**："
+                        f"Random Forest 平均 AUC = **{cv_summary['rf_auc_mean']:.3f} ± {cv_summary['rf_auc_std']:.3f}**、"
+                        f"平均準確率 = **{cv_summary['rf_acc_mean']*100:.1f}%**、平均 F1 = **{cv_summary['rf_f1_mean']:.3f}**；"
+                        f"Logistic Regression 平均 AUC = **{cv_summary['lr_auc_mean']:.3f} ± {cv_summary['lr_auc_std']:.3f}**。"
+                    )
 
                 ml_c1, ml_c2 = st.columns([1.0, 1.2])
                 with ml_c1:
@@ -1351,38 +1425,37 @@ else:
                     fig_roc.add_trace(go.Scatter(x=fpr_rf, y=tpr_rf, mode="lines", name=f"Random Forest (AUC={rf_auc:.3f})", line=dict(color="#66c0f4", width=3)))
                     fig_roc.add_trace(go.Scatter(x=fpr_lr, y=tpr_lr, mode="lines", name=f"Logistic Reg (AUC={lr_auc:.3f})", line=dict(color="#4ecdc4", width=2.5)))
                     fig_roc.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name="隨機基準線 (0.50)", line=dict(color="#8f98a0", dash="dash")))
-                    fig_roc.update_layout(template="plotly_dark", title="流失預測模型 ROC-AUC 曲線",
+                    fig_roc.update_layout(template="plotly_dark", title="負評退坑預測 ROC-AUC 曲線",
                                           xaxis_title="False Positive Rate", yaxis_title="True Positive Rate",
                                           paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)", height=340)
                     st.plotly_chart(fig_roc, use_container_width=True)
                     st.markdown("""
                     <div class="chart-note">
-                        <strong>怎麼看這張圖：</strong> 檢驗機器學習模型預測「玩家會不會退坑」的準度。灰色虛線（0.50）代表亂猜，<strong>藍／綠線越往左上角拱起、AUC 越接近 1.0</strong>，代表透過這些遊戲痛點預測退坑越準確。
+                        <strong>怎麼看這張圖：</strong> 僅在負評玩家中預測誰會真正退坑。藍／綠線越往左上角拱起、AUC 越接近 1.0，代表結合痛點特徵與評論時數的預測力越顯著優於隨機猜測與多數類基準線。
                     </div>
                     """, unsafe_allow_html=True)
 
                 with ml_c2:
-                    coefs = lr_pipe.named_steps["clf"].coef_[0]
+                    importances = rf_clf.feature_importances_
                     imp_df = pd.DataFrame({
                         "特徵變數": X_df.columns,
-                        "標準化邏輯迴歸係數": np.round(coefs, 3),
-                        "影響方向": ["正向推升退坑風險" if c > 0 else "保護留存／降低流失" for c in coefs]
-                    }).sort_values("標準化邏輯迴歸係數", ascending=True)
+                        "特徵重要度 (Gini Importance)": np.round(importances, 3)
+                    }).sort_values("特徵重要度 (Gini Importance)", ascending=True)
                     fig_imp = px.bar(
-                        imp_df, x="標準化邏輯迴歸係數", y="特徵變數", orientation="h",
-                        color="影響方向", color_discrete_map={"正向推升退坑風險": "#ff4b4b", "保護留存／降低流失": "#4ecdc4"},
-                        template="plotly_dark", title="模型可解釋性 (XAI)：各痛點對退坑的真實邊際影響"
+                        imp_df, x="特徵重要度 (Gini Importance)", y="特徵變數", orientation="h",
+                        template="plotly_dark", title="Random Forest 特徵重要度排行（控制遊玩時數後）"
                     )
+                    fig_imp.update_traces(marker_color="#66c0f4")
                     fig_imp.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)",
                                           yaxis_title="", height=340)
                     st.plotly_chart(fig_imp, use_container_width=True)
                     st.markdown("""
                     <div class="chart-note">
-                        <strong>怎麼看這張圖：</strong> 拆解模型是看哪些條件來判斷退坑。<strong>紅色長條向右越長</strong>，代表這個因素越會逼走玩家；<strong>綠色長條向左</strong>，則代表該因素有助於留住玩家（例如玩越久通常越不容易退坑）。
+                        <strong>怎麼看這張圖：</strong> 顯示 Random Forest 在區分「邊罵邊玩」與「罵完退坑」時最依賴哪些特徵（嚴格使用評論當下時數 <code>playtime_at_review</code>，避免任何未來資訊洩漏）。
                     </div>
                     """, unsafe_allow_html=True)
             else:
-                st.info("目前這組資料類別分布過於偏斜，請調整參數或更換遊戲檢視模型評估結果。")
+                st.info("目前負評樣本數或類別分布不足以進行分層交叉驗證，請調高抓取評論數量 (N) 再試。")
 
             st.divider()
             st.markdown("#### 3. 關聯與穩定度檢驗：痛點會一起爆發嗎？換條件排名會跑掉嗎？")
