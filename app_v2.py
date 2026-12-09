@@ -984,7 +984,7 @@ with st.sidebar:
                                  help="排除剛發表還沒時間累積後續時數的新評論，避免 ΔT 誤判為流失")
         prior_c = st.slider("貝葉斯小樣本平滑強度 (C)", 0, 20, 10, 2,
                             help="防止冷門屬性因為樣本太少而衝到 100% 負評")
-        st.caption("資料來源固定為 Steam 官方 API 即時抓取；已移除本地 CSV 上傳，確保每次分析都是最新線上數據。")
+        
 
 if sb_run and sb_appid1:
     load_game_pair(sb_appid1, sb_name1, sb_appid2, sb_name2, target_count, churn_mins, min_days_ago=min_days_ago, use_pk=sb_pk_on)
@@ -1001,7 +1001,7 @@ if not st.session_state["data_ready"]:
     st.markdown("""
     <div class="picker-header">
         <div style="font-size:19px;font-weight:800;color:#ffffff;margin-bottom:4px;">第一步：選擇你想體檢與比較的 Steam 遊戲</div>
-        <div style="font-size:13.5px;color:#b8cde0;">先在左側選出「遊戲 A」（建議優先選擇付費買斷制大作如《黑神話：悟空》或《幻獸帕魯》），系統會即時向 Steam API 擷取真實評論與遊玩時數。</div>
+        
     </div>
     """, unsafe_allow_html=True)
 
@@ -1067,24 +1067,16 @@ if not st.session_state["data_ready"]:
     recs, detected_genres = recommend_same_genre_games(h_appid1, h_name1, top_k=3)
     genre_label = " / ".join(detected_genres[:3]) if detected_genres else "同類型熱門"
     st.markdown(f"#### 為《{h_name1 or '目標遊戲'}》推薦的「同類型競品」一鍵比較")
-    st.caption(f"系統已自動比對 Steam 官方遊戲類型（**{genre_label}**），點擊下方任一款同類對手即可即時抓取真實資料進行對比：")
-
+    
     rec_cols = st.columns(3)
     for idx, peer in enumerate(recs):
-        with rec_cols[idx]:
-            short_a = CATALOG_BY_ID[str(h_appid1)]["short"] if str(h_appid1) in CATALOG_BY_ID else (h_name1[:16] if h_name1 else "遊戲 A")
-            btn_text = f"{short_a} vs {peer['short']}\n（同屬：{peer['category']}）"
-            if st.button(btn_text, use_container_width=True, key=f"rec_same_genre_{idx}_{peer['appid']}"):
-                target_a_id = h_appid1 or "2358720"
-                target_a_name = h_name1 or "Black Myth: Wukong (黑神話：悟空)"
+       
                 load_game_pair(target_a_id, target_a_name, peer["appid"], peer["name"], target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
                 st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
 
     st.write("")
     with st.expander("查看其他熱門「同類型」示範組（生存／射擊／運動）", expanded=False):
-        g_col1, g_col2, g_col3 = st.columns(3)
-        if g_col1.button("幻獸帕魯 vs 方舟：生存飛升\n（同屬：開放世界生存建造）", use_container_width=True, key="preset_surv"):
-            load_game_pair("1623730", "Palworld (幻獸帕魯)", "2399830", "ARK: Survival Ascended (方舟：生存飛升)", target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
+
             st.rerun()  # 成功或失敗都重新整理，讓錯誤訊息立即顯示
         if g_col2.button("PUBG vs Apex Legends\n（同屬：免費制多人大逃殺射擊）", use_container_width=True, key="preset_fps"):
             load_game_pair("578080", "PUBG: BATTLEGROUNDS (絕地求生)", "1172470", "Apex Legends", target_count, churn_mins, min_days_ago=min_days_ago, use_pk=True)
