@@ -449,95 +449,153 @@ def smart_steam_search(term):
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
+# Steam 於 2026/10/22 停用舊的 store.steampowered.com/appreviews 端點，
+# 改用官方 Web API：IUserReviewsService/GetAppReviews（不需金鑰，參數以 input_json 傳遞）
+STEAM_REVIEWS_URL = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
+FILTER_RECENT = 1          # k_EUserReviewsAppReviewsFilter_Recent
+REVIEW_TYPE_ALL = 0        # k_EUserReviewsReviewType_All
+PURCHASE_TYPE_ALL = 1      # k_EUserReviewsPurchaseType_All
+FETCH_TIME_BUDGET_SEC = 150  # 單一遊戲抓取的時間上限，避免畫面無限等待
+
+
+def _steam_get_reviews_page(session, query, stats, deadline):
+    """
+    呼叫一次 GetAppReviews（含重試）。成功回傳 (資料 dict, 200)；失敗回傳 (None, 狀態碼或 None)。
+    429 / 5xx / 逾時會依 Retry-After 或指數退避重試；其他 4xx 直接放棄。
+    """
+    last_code = None
+    for attempt in range(4):
+        if time.time() > deadline:
+            stats["last_error"] = "超過抓取時間上限"
+            return None, last_code
+        stats["api_requests"] += 1
+        try:
+            resp = session.get(
+                STEAM_REVIEWS_URL,
+                params={"input_json": json.dumps(query, ensure_ascii=False)},
+                timeout=20
+            )
+        except requests.exceptions.Timeout:
+            stats["status_counts"]["Timeout"] = stats["status_counts"].get("Timeout", 0) + 1
+            stats["last_error"] = "連線逾時"
+            time.sleep(min(1.5 * (2 ** attempt), 12))
+            continue
+        except requests.exceptions.RequestException as e:
+            name = type(e).__name__
+            stats["status_counts"][name] = stats["status_counts"].get(name, 0) + 1
+            stats["last_error"] = f"連線錯誤（{name}）"
+            time.sleep(min(1.5 * (2 ** attempt), 12))
+            continue
+
+        last_code = resp.status_code
+        stats["status_counts"][last_code] = stats["status_counts"].get(last_code, 0) + 1
+
+        if last_code == 200:
+            try:
+                body = json.loads(resp.text.lstrip("\ufeff").strip())
+            except ValueError:
+                stats["last_error"] = "Steam 回應不是 JSON"
+                time.sleep(min(1.5 * (2 ** attempt), 12))
+                continue
+            # 新版 Web API 會包在 {"response": {...}} 裡；沒有 success 欄位，以 HTTP 200 為準
+            return (body.get("response", body) if isinstance(body, dict) else {}), 200
+
+        if last_code == 429 or last_code >= 500:
+            retry_after = resp.headers.get("Retry-After", "")
+            wait = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 1.5 * (2 ** attempt)
+            stats["last_error"] = f"HTTP {last_code}"
+            time.sleep(min(wait, 15))
+            continue
+
+        # 400 / 403 / 404 等：重試也不會成功
+        stats["last_error"] = f"HTTP {last_code}"
+        return None, last_code
+
+    return None, last_code
+
+
 def _fetch_steam_raw_live(appid: str, target_count: int, min_days_ago: int = 14):
     """
-    每次呼叫都直接向 Steam 官方 API 抓取最新真實評論（刻意不使用 st.cache_data，避免讀到舊快取），
-    過濾近期未沉澱評論，並提取原生驗證欄位。
+    每次呼叫都直接向 Steam 官方 Web API 抓取最新真實評論（不使用 st.cache_data），
+    排除近 N 天內未沉澱評論，並提取原生驗證欄位。
     回傳 (評論清單, 抓取紀錄 meta)。
+    註：Steam 官方說明匿名請求的回應最多可能被 Steam 端快取 10 分鐘。
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-        "Referer": f"https://store.steampowered.com/app/{appid}/",
-        # 要求中間節點不要回傳快取內容
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache"
-    }
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "SteamChurnAnalyzer/2.0 (academic data science project)",
+        "Accept": "application/json",
+    })
     reviews_dict = {}
     now_ts = time.time()
-    cutoff_ts = now_ts - (min_days_ago * 86400)
-    api_requests = 0
-    api_ok_pages = 0
+    cutoff_ts = int(now_ts - (min_days_ago * 86400))
+    deadline = now_ts + FETCH_TIME_BUDGET_SEC
+    stats = {"api_requests": 0, "api_ok_pages": 0, "status_counts": {}, "last_error": ""}
+    use_date_filter = min_days_ago > 0
+    stop_all = False
 
     # 先抓繁中與簡中；若不足 target_count 再以全語言補齊
     for lang in ["tchinese", "schinese", "all"]:
-        if len(reviews_dict) >= target_count:
+        if len(reviews_dict) >= target_count or stop_all:
             break
         cursor = "*"
-        consecutive_fails = 0
         max_pages = (target_count // 100) + 8
 
         for _ in range(max_pages):
             if len(reviews_dict) >= target_count:
                 break
 
-            params = {
-                "json": 1,
-                "filter": "recent",
-                "language": lang,
-                "review_type": "all",
-                "purchase_type": "all",
+            query = {
+                "appid": int(appid),
+                "filter": FILTER_RECENT,
+                "languages": [lang],
+                "review_type": REVIEW_TYPE_ALL,
+                "purchase_type": PURCHASE_TYPE_ALL,
                 "num_per_page": 100,
-                "cursor": cursor
+                "cursor": cursor,
             }
+            if use_date_filter:
+                # 直接請 Steam 排除「抓取前 N 天內」的評論，熱門遊戲不必翻過大量新評論
+                query.update({
+                    "date_range_start": cutoff_ts,
+                    "date_range_end": int(now_ts) + 86400,
+                    "date_range_exclude": True,
+                })
 
-            success, reviews, res_obj = False, [], {}
-            for attempt in range(3):
-                try:
-                    api_requests += 1
-                    resp = requests.get(
-                        f"https://store.steampowered.com/appreviews/{appid}",
-                        params=params,
-                        headers=headers,
-                        timeout=15
-                    )
-                    if resp.status_code == 200:
-                        clean_body = resp.text.lstrip('\ufeff').strip()
-                        if clean_body.startswith("{"):
-                            res_obj = json.loads(clean_body)
-                            if res_obj.get("success") == 1:
-                                reviews = res_obj.get("reviews", [])
-                                success = True
-                                break
-                    # \u975e 200\uff08\u4f8b\u5982 429 \u8acb\u6c42\u904e\u591a\uff09\u6216\u5167\u5bb9\u7570\u5e38\u6642\uff0c\u7a0d\u7b49\u5f8c\u91cd\u8a66
-                    time.sleep(0.6 * (attempt + 1))
-                except Exception:
-                    time.sleep(0.6 * (attempt + 1))
+            data, code = _steam_get_reviews_page(session, query, stats, deadline)
 
-            if not success or not reviews:
-                consecutive_fails += 1
-                if consecutive_fails >= 2:
-                    break
-                continue
+            if data is None and code == 400 and use_date_filter:
+                # 若 Steam 不接受日期參數，改為不帶日期參數重抓（下方仍會在本地排除近 N 天評論）
+                use_date_filter = False
+                for k in ["date_range_start", "date_range_end", "date_range_exclude"]:
+                    query.pop(k, None)
+                data, code = _steam_get_reviews_page(session, query, stats, deadline)
 
-            consecutive_fails = 0
-            api_ok_pages += 1
+            if data is None:
+                # 連線／限流等錯誤與語言無關，停止抓取避免持續觸發限流
+                stop_all = True
+                break
+
+            reviews = data.get("reviews") or []
+            if not reviews:
+                break  # 這個語言已經沒有更多評論，換下一個語言
+
+            stats["api_ok_pages"] += 1
             for r in reviews:
                 rid = str(r.get("recommendationid", ""))
                 txt = str(r.get("review", "")).strip()
-                ts_created = float(r.get("timestamp_created", 0))
+                ts_created = float(r.get("timestamp_created", 0) or 0)
 
-                # 排除抓取日前 N 天內剛寫的評論，避免因觀察期不足導致 ΔT 誤判為流失
+                # 排除抓取日前 N 天內剛寫的評論，避免因觀察期不足導致 ΔT 誤判為流失（本地再檢查一次）
                 if min_days_ago > 0 and ts_created > cutoff_ts:
                     continue
 
                 if rid and rid not in reviews_dict and len(txt) >= 2:
-                    author = r.get("author", {})
-                    pt_forever = float(author.get("playtime_forever", 0))
-                    pt_at_review = float(author.get("playtime_at_review", pt_forever))
-                    pt_2weeks = float(author.get("playtime_last_two_weeks", 0))
-                    last_played = float(author.get("last_played", 0))
+                    author = r.get("author", {}) or {}
+                    pt_forever = float(author.get("playtime_forever", 0) or 0)
+                    pt_at_review = float(author.get("playtime_at_review", pt_forever) or 0)
+                    pt_2weeks = float(author.get("playtime_last_two_weeks", 0) or 0)
+                    last_played = float(author.get("last_played", 0) or 0)
                     post_mins = max(0.0, pt_forever - pt_at_review)
                     voted_up = bool(r.get("voted_up", False))
                     refunded = bool(r.get("refunded", False))
@@ -552,23 +610,50 @@ def _fetch_steam_raw_live(appid: str, target_count: int, min_days_ago: int = 14)
                         "playtime_2weeks_mins": pt_2weeks,
                         "days_since_last_played": round((now_ts - last_played) / 86400.0, 1) if last_played > 0 else np.nan,
                         "post_review_mins": post_mins,
-                        "votes_up": int(r.get("votes_up", 0))
+                        "votes_up": int(r.get("votes_up", 0) or 0)
                     }
                     if len(reviews_dict) >= target_count:
                         break
 
-            new_cursor = res_obj.get("cursor")
+            new_cursor = data.get("cursor")
             if not new_cursor or new_cursor == cursor:
                 break
             cursor = new_cursor
-            time.sleep(0.2)
+            time.sleep(0.5)  # 匿名呼叫的限流較嚴，頁與頁之間稍微間隔
 
     meta = {
         "fetched_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-        "api_requests": api_requests,
-        "api_ok_pages": api_ok_pages,
+        "api_requests": stats["api_requests"],
+        "api_ok_pages": stats["api_ok_pages"],
+        "status_counts": {str(k): v for k, v in stats["status_counts"].items()},
+        "last_error": stats["last_error"],
+        "stopped_early": stop_all,
     }
     return list(reviews_dict.values()), meta
+
+
+def describe_fetch_failure(meta):
+    """把抓取紀錄轉成看得懂的失敗原因與建議"""
+    counts = meta.get("status_counts", {}) or {}
+    last_error = meta.get("last_error", "")
+    if "429" in counts:
+        return ("Steam 判定請求太頻繁（HTTP 429）。沒有金鑰的請求共用較低的頻率上限；"
+                "部署在 Streamlit Cloud 時多個 App 共用同一組 IP，特別容易被限流。請等 3～5 分鐘再試，"
+                "或在自己的電腦用 streamlit run 執行。")
+    if "403" in counts:
+        return "Steam 拒絕了這個連線（HTTP 403），常見於雲端主機的 IP 被擋。請改在自己的電腦執行，或稍後再試。"
+    if "400" in counts:
+        return "Steam 不接受這次的查詢參數（HTTP 400），請確認 AppID 是否正確。"
+    if "404" in counts:
+        return "找不到這個 AppID 的評論（HTTP 404），請確認 AppID 是否正確。"
+    if any(k.startswith("5") for k in counts):
+        return "Steam 伺服器暫時異常（HTTP 5xx），請稍後再試。"
+    if last_error:
+        return f"無法連上 Steam（{last_error}），請檢查網路後再試。"
+    if meta.get("api_ok_pages", 0) == 0 and counts.get("200"):
+        return "Steam 有正常回應，但符合條件的評論是 0 則。可以把「排除近 N 天內的評論」調小，或換一款評論較多的遊戲。"
+    return "Steam 有回應，但沒有可用的評論。"
+
 
 def fetch_steam_data(appid, target_count, churn_threshold_mins, min_days_ago=14, progress_bar=None, status_text=None):
     if progress_bar and status_text:
@@ -818,8 +903,8 @@ def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, min_
     if df_main.empty:
         st.session_state["fetch_error"] = (
             f"無法從 Steam 官方 API 取得 {main_name} ({main_appid}) 的評論資料"
-            f"（共送出 {meta_main['api_requests']} 次請求）。請確認 AppID 是否正確、"
-            f"或把「排除近 N 天內的評論」調小後再試；系統不會改用舊資料或假資料。"
+            f"（共送出 {meta_main['api_requests']} 次請求，回應狀態：{meta_main.get('status_counts') or '無'}）。"
+            f"{describe_fetch_failure(meta_main)}系統不會改用舊資料或假資料。"
         )
         st.session_state["data_ready"] = False
         return
@@ -834,6 +919,7 @@ def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, min_
     st.session_state["pk_fetch_meta"] = None
 
     if use_pk and pk_appid:
+        time.sleep(1.0)  # 兩款遊戲之間稍作間隔，降低觸發 Steam 限流的機會
         df_comp, _, meta_pk = fetch_steam_data(pk_appid, n_cnt, c_mins, min_days_ago)
         if not df_comp.empty:
             st.session_state["pk_df"] = df_comp
@@ -843,7 +929,10 @@ def load_game_pair(main_appid, main_name, pk_appid, pk_name, n_cnt, c_mins, min_
         else:
             st.session_state["pk_df"] = None
             st.session_state["pk_enabled"] = False
-            st.session_state["pk_warning"] = f"對照組 {pk_name} ({pk_appid}) 這次沒有從 Steam API 抓到評論，已暫時改為單款遊戲模式。"
+            st.session_state["pk_warning"] = (
+                f"對照組 {pk_name} ({pk_appid}) 這次沒有從 Steam API 抓到評論，已暫時改為單款遊戲模式。"
+                f"{describe_fetch_failure(meta_pk)}"
+            )
     else:
         st.session_state["pk_df"] = None
         st.session_state["pk_name"] = ""
@@ -1084,7 +1173,8 @@ else:
             st.caption(
                 f"🟢 資料來源：Steam 官方 API 即時抓取｜抓取時間：{f_meta.get('fetched_at', '—')}（台北時間）｜"
                 f"API 請求 {f_meta.get('api_requests', 0)} 次｜評論日期 {f_meta.get('review_date_min', '—')} ～ {f_meta.get('review_date_max', '—')}｜"
-                f"已排除近 {f_params.get('min_days_ago', min_days_ago)} 天內未沉澱評論"
+                f"已排除近 {f_params.get('min_days_ago', min_days_ago)} 天內未沉澱評論",
+                help="使用 Steam 官方 Web API（IUserReviewsService/GetAppReviews）。Steam 官方說明匿名請求的回應最多可能在 Steam 端快取 10 分鐘。"
             )
             pk_meta = st.session_state.get("pk_fetch_meta")
             if st.session_state.get("pk_enabled") and pk_meta:
