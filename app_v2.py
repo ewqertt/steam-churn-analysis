@@ -718,6 +718,7 @@ def run_sentence_absa(df):
                 "date": row["date"],
                 "aspect": aspect,
                 "is_neg": is_neg,
+                "from_neg_review": overall_neg,   # 這則評論本身是不是負評（用來把 2×2 表限定在負評內）
                 "is_churned_pain": is_neg and is_churned,
                 "playtime_hrs": float(row["playtime_at_review_hrs"]),
                 "lifecycle": classify_lifecycle(float(row["playtime_at_review_hrs"])),
@@ -732,8 +733,9 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
         return pd.DataFrame()
     total_weighted = df_absa["empathy_weight"].sum()
     g_neg = df_absa["is_neg"].mean()
-    neg_only = df_absa[df_absa["is_neg"]]
-    g_churn = neg_only["is_churned_pain"].mean() if not neg_only.empty else 0.0
+    # 流失相關指標只看「負評中的負面提及」，好評裡順口抱怨的句子不納入
+    neg_pain_all = df_absa[df_absa["is_neg"] & df_absa["from_neg_review"]]
+    g_churn = neg_pain_all["is_churned_pain"].mean() if not neg_pain_all.empty else 0.0
 
     # 【關鍵修正】2×2 列聯表僅在「負評母體」內比較（邊罵邊玩 vs. 罵完退坑），避免混入好評放大 OR
     neg_reviews = df_reviews[~df_reviews["voted_up"].astype(bool)]
@@ -747,15 +749,17 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
         if sub.empty:
             continue
         m_cnt = len(sub)
-        n_cnt = int(sub["is_neg"].sum())
-        c_cnt = int(sub["is_churned_pain"].sum())
+        n_cnt = int(sub["is_neg"].sum())                       # 所有評論中的負面提及（算平滑負評率用）
+        sub_np = sub[sub["is_neg"] & sub["from_neg_review"]]   # 負評中負面提及此屬性者
+        n_np = len(sub_np)
+        c_cnt = int(sub_np["is_churned_pain"].sum())
         w_vol = sub["empathy_weight"].sum()
 
-        # 僅在負評樣本內建立 2×2 表
-        a = c_cnt
-        b = max(0, n_cnt - c_cnt)
-        c = max(0, tot_neg_churn - a)
-        d = max(0, (tot_neg_n - n_cnt) - c)
+        # 僅在負評樣本內建立 2×2 表（四格加總 = 負評總數）
+        a = c_cnt                                  # 負評中提到此痛點、且退坑
+        b = max(0, n_np - c_cnt)                   # 負評中提到此痛點、沒退坑
+        c = max(0, tot_neg_churn - a)              # 負評中沒提到此痛點、且退坑
+        d = max(0, (tot_neg_n - n_np) - c)         # 負評中沒提到此痛點、沒退坑
 
         or_val, ci_low, ci_high, p_val = calc_odds_ratio_ci_pvalue(a, b, c, d)
         p_adj = min(1.0, p_val * num_aspects)  # Bonferroni 多重比較校正
@@ -767,14 +771,15 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
 
         raw_neg_rate = n_cnt / m_cnt if m_cnt > 0 else 0.0
         s_neg = (n_cnt + prior_strength * g_neg) / (m_cnt + prior_strength)
-        s_churn = (c_cnt + prior_strength * g_churn) / (n_cnt + prior_strength)
+        s_churn = (c_cnt + prior_strength * g_churn) / (n_np + prior_strength)
         w_share = w_vol / total_weighted if total_weighted > 0 else 0.0
-        med_pt = sub[sub["is_neg"]]["playtime_hrs"].median() if n_cnt > 0 else 0.0
+        med_pt = sub_np["playtime_hrs"].median() if n_np > 0 else 0.0
 
         rows.append({
             "痛點屬性": asp,
             "提及次數": m_cnt,
             "負面提及數": n_cnt,
+            "負評內提及數": n_np,
             "原始負評率 (%)": round(raw_neg_rate * 100, 1),
             "平滑負評率 (%)": round(s_neg * 100, 1),
             "平滑流失轉化率 (%)": round(s_churn * 100, 1),
@@ -785,6 +790,7 @@ def calculate_ppi(df_reviews, df_absa, prior_strength=10.0):
             "_or_num": or_val,
             "_ci_low": ci_low,
             "_ci_high": ci_high,
+            "_p_adj": p_adj,
             "_raw": (w_share * 0.30) + (s_neg * 0.35) + (s_churn * 0.35)
         })
 
@@ -844,7 +850,7 @@ def run_sensitivity_kendall_w(df_reviews, prior_strength):
 
 def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, early_churn_cnt, churn_mins, ppi_df):
     top1 = ppi_df.iloc[0]
-    cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "Bonferroni 校正 p", "痛點衝擊指數 (PPI)"]
+    cols = ["痛點屬性", "提及次數", "負面提及數", "負評內提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "OR 95% 信賴區間", "Bonferroni 校正 p", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
     sub_tbl = ppi_df[cols]
     try:
         md_table = sub_tbl.to_markdown(index=False)
@@ -867,7 +873,7 @@ def generate_markdown_brief(game_name, total_n, neg_ratio, churn_in_neg, early_c
         md_table,
         "",
         "## 3. 優先修復建議",
-        f"- **第一優先（緊急熱修）**：【{top1['痛點屬性']}】（急迫度 {top1['痛點衝擊指數 (PPI)']} 分｜負評內勝算比 {top1['負評內勝算比 (OR)']}｜中位數遊玩時數 {top1['負評中位數時數 (hr)']} 小時）。"
+        f"- **急迫度第一名**：【{top1['痛點屬性']}】（急迫度 {top1['痛點衝擊指數 (PPI)']} 分｜負評內勝算比 {top1['負評內勝算比 (OR)']}｜Bonferroni 校正 p {top1['Bonferroni 校正 p']}｜負評中位數遊玩時數 {top1['負評中位數時數 (hr)']} 小時）。"
     ]
     return "\n".join(lines)
 
@@ -1190,12 +1196,23 @@ else:
         top1 = ppi_df.iloc[0]
         top1_name = top1["痛點屬性"]
         top1_plain = ASPECT_PLAIN_DESC.get(top1_name, "核心遊戲體驗問題")
+        top1_or = float(top1["_or_num"])
+        top1_p = float(top1["_p_adj"])
+        if top1_or > 1.0 and top1_p < 0.05:
+            # 勝算比 > 1 且校正後顯著，才稱為「退坑主因」
+            v_title = f"體檢結論：頭號退坑主因【{top1_name}】"
+            v_body = (f"玩家最常反映「<strong>{top1_plain}</strong>」，負評玩家遇到此問題後的退坑勝算為其他負評玩家的 "
+                      f"<strong>{top1['負評內勝算比 (OR)']}</strong>（校正後 p = {top1_p:.3f}，急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），"
+                      f"建議列為最優先修復項目。")
+        else:
+            v_title = f"體檢結論：急迫度第一名【{top1_name}】"
+            v_body = (f"玩家最常反映「<strong>{top1_plain}</strong>」（急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），"
+                      f"但在負評玩家中與退坑尚未達統計顯著關聯（勝算比 <strong>{top1['負評內勝算比 (OR)']}</strong>，校正後 p = {top1_p:.3f}）。"
+                      f"此項分數高主要來自抱怨聲量與負評率，建議持續追蹤，並搭配分頁四判斷是否需要投入緊急人力。")
         st.markdown(f"""
         <div class="verdict-box">
-            <div class="verdict-title">體檢結論：頭號退坑主因【{top1_name}】</div>
-            <div class="verdict-body">
-                玩家最常反映「<strong>{top1_plain}</strong>」，在負評群體中的退坑勝算比為 <strong>{top1['負評內勝算比 (OR)']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} / 100 分），建議列為最優先修復項目。
-            </div>
+            <div class="verdict-title">{v_title}</div>
+            <div class="verdict-body">{v_body}</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1262,22 +1279,60 @@ else:
             top2 = ppi_df.iloc[1] if len(ppi_df) > 1 else top1
             low_last = ppi_df.iloc[-1]
 
+            # 卡片文字依實際數據判斷，不再固定寫死
+            def _player_stage(med):
+                if med <= 2.0:
+                    return "新手玩家"
+                if med <= 20.0:
+                    return "前期玩家"
+                return "老玩家"
+
+            def _p0_text(row):
+                med = float(row["負評中位數時數 (hr)"])
+                if int(row["負評內提及數"]) == 0:
+                    return "負評玩家中沒有人直接提到這個問題，分數主要來自好評中的抱怨，建議先持續觀察。"
+                if med <= 2.0:
+                    return (f"遇到這個問題的負評玩家，中位數只玩了 <strong>{med} 小時</strong>就寫負評，"
+                            f"正落在 Steam 2 小時退款黃金期，建議研發團隊立刻優先搶修。")
+                if med <= 20.0:
+                    return (f"遇到這個問題的負評玩家，中位數玩了 <strong>{med} 小時</strong>就寫負評，"
+                            f"屬於前期體驗流失，建議排入最近一次熱修。")
+                return (f"抱怨這個問題的負評玩家中位數已玩 <strong>{med} 小時</strong>，多為老玩家；急迫度高主要來自抱怨聲量與負評率，"
+                        f"建議搭配分頁四的勝算比確認是否真的導致退坑，再決定是否投入緊急人力。")
+
+            def _p1_text(row):
+                med = float(row["負評中位數時數 (hr)"])
+                if int(row["負評內提及數"]) == 0:
+                    return "負評玩家中沒有人直接提到這個問題，建議先持續觀察。"
+                return (f"提到這個問題的負評玩家中，平滑後有 <strong>{row['平滑流失轉化率 (%)']}%</strong> 選擇退坑，"
+                        f"主要影響中位數玩了約 <strong>{med} 小時</strong>的{_player_stage(med)}，建議在下個大改版前提出對策。")
+
+            def _p2_text(row):
+                med = float(row["負評中位數時數 (hr)"])
+                if int(row["負評內提及數"]) == 0:
+                    return "負評玩家中沒有人直接提到這個問題，排進平常例行更新觀察即可。"
+                if med > 20.0:
+                    return (f"抱怨這塊的負評玩家中位數已玩 <strong>{med} 小時</strong>，屬於邊罵邊玩的核心玩家，"
+                            f"排進平常例行更新調整即可，不用跟緊急 Bug 搶人力。")
+                return (f"抱怨這塊的負評玩家中位數玩了 <strong>{med} 小時</strong>，急迫度在五項中最低，"
+                        f"排進平常例行更新調整即可。")
+
             st.markdown(f"""
             <div class="action-grid">
               <div class="action-card" style="border-top: 4px solid #ff4b4b;">
                 <h4 style="color:#ff6b6b;">P0 第一優先：馬上緊急修復</h4>
                 <p><strong>鎖定問題：{top1['痛點屬性']}</strong>（急迫度 {top1['痛點衝擊指數 (PPI)']} 分）</p>
-                <p>遇到這個問題的玩家，中位數只玩了 <strong>{top1['負評中位數時數 (hr)']} 小時</strong>就寫負評，最容易引發首兩小時流失效應，建議研發團隊立刻優先搶修。</p>
+                <p>{_p0_text(top1)}</p>
               </div>
               <div class="action-card" style="border-top: 4px solid #ffa15a;">
                 <h4 style="color:#ffa15a;">P1 第二優先：近期版本改善</h4>
                 <p><strong>鎖定問題：{top2['痛點屬性']}</strong>（急迫度 {top2['痛點衝擊指數 (PPI)']} 分）</p>
-                <p>這個問題會讓 <strong>{top2['平滑流失轉化率 (%)']}%</strong> 的負評玩家選擇退坑，主要傷害玩了約 <strong>{top2['負評中位數時數 (hr)']} 小時</strong>的中期玩家，建議在下個大改版前提出對策。</p>
+                <p>{_p1_text(top2)}</p>
               </div>
               <div class="action-card" style="border-top: 4px solid #4ecdc4;">
                 <h4 style="color:#4ecdc4;">P2 第三優先：常態慢慢微調</h4>
                 <p><strong>鎖定問題：{low_last['痛點屬性']}</strong>（急迫度 {low_last['痛點衝擊指數 (PPI)']} 分）</p>
-                <p>抱怨這塊的玩家通常已玩超過 <strong>{low_last['負評中位數時數 (hr)']} 小時</strong>，屬於邊罵邊玩的核心鐵粉，排進平常例行更新調整即可，不用跟緊急 Bug 搶人力。</p>
+                <p>{_p2_text(low_last)}</p>
               </div>
             </div>
             """, unsafe_allow_html=True)
@@ -1410,9 +1465,9 @@ else:
 
         # --- TAB 4: 資料科學與統計驗證 ---
         with tabs[3]:
-            st.markdown("""
+            st.markdown(f"""
             <div class="explain-strip">
-                <strong>嚴謹統計與建模驗證：</strong> 本頁僅針對<strong>負評玩家母體（N = {len(neg_df)}）</strong>進行勝算比（OR）與監督式學習預測，排除好評混入造成的偏誤，並與多數類基準線（Baseline）及 5-Fold 交叉驗證進行對照。
+                <strong>嚴謹統計與建模驗證：</strong> 本頁僅針對<strong>負評玩家母體（N = {len(neg_df)}）</strong>進行勝算比（OR）與監督式學習預測，排除好評混入造成的偏誤，並與多數類基準線（Baseline）及分層 K 折交叉驗證進行對照。
             </div>
             """, unsafe_allow_html=True)
 
@@ -1461,7 +1516,7 @@ else:
                 </div>
                 """, unsafe_allow_html=True)
 
-            show_cols = ["痛點屬性", "提及次數", "負面提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "OR 95% 信賴區間", "Bonferroni 校正 p", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
+            show_cols = ["痛點屬性", "提及次數", "負面提及數", "負評內提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "OR 95% 信賴區間", "Bonferroni 校正 p", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
             st.dataframe(ppi_df[show_cols], use_container_width=True, hide_index=True)
             st.caption("註：2×2 列聯表僅在負評樣本內建立（排除好評混入），p-value 已採 Bonferroni 多重比較校正（×5 維度）。")
 
@@ -1483,7 +1538,7 @@ else:
                 m1.metric("多數類基準線 (Baseline)", f"{base_acc*100:.1f}%")
                 m2.metric("Random Forest AUC", f"{rf_auc:.3f}")
                 m3.metric("Logistic Reg AUC", f"{lr_auc:.3f}")
-                m4.metric("RF 測試集準確率", f"{rf_acc*100:.1f}%", delta=f"+{(rf_acc-base_acc)*100:.1f}% vs 基準")
+                m4.metric("RF 測試集準確率", f"{rf_acc*100:.1f}%", delta=f"{(rf_acc-base_acc)*100:+.1f}% vs 基準")
                 m5.metric("RF 流失預測 F1", f"{rf_f1:.3f}")
 
                 if cv_summary:
@@ -1520,7 +1575,7 @@ else:
                     }).sort_values("特徵重要度 (Gini Importance)", ascending=True)
                     fig_imp = px.bar(
                         imp_df, x="特徵重要度 (Gini Importance)", y="特徵變數", orientation="h",
-                        template="plotly_dark", title="Random Forest 特徵重要度排行（控制遊玩時數後）"
+                        template="plotly_dark", title="Random Forest 特徵重要度排行（Gini Importance）"
                     )
                     fig_imp.update_traces(marker_color="#66c0f4")
                     fig_imp.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(23,26,33,0.6)",
