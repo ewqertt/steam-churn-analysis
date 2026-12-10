@@ -1518,7 +1518,11 @@ else:
 
             show_cols = ["痛點屬性", "提及次數", "負面提及數", "負評內提及數", "平滑負評率 (%)", "平滑流失轉化率 (%)", "負評內勝算比 (OR)", "OR 95% 信賴區間", "Bonferroni 校正 p", "負評中位數時數 (hr)", "痛點衝擊指數 (PPI)"]
             st.dataframe(ppi_df[show_cols], use_container_width=True, hide_index=True)
-            st.caption("註：2×2 列聯表僅在負評樣本內建立（排除好評混入），p-value 已採 Bonferroni 多重比較校正（×5 維度）。")
+            st.markdown("""
+            <div class="chart-note">
+                <strong>怎麼看這張表：</strong>每一列是一種痛點。「負評內提及數」是負評中抱怨這個問題的人數；<strong>勝算比大於 1</strong> 代表抱怨它的負評玩家比其他負評玩家更容易退坑，但要<strong>信賴區間沒跨過 1、校正後 p 帶有 *</strong> 才算統計顯著（ns＝不顯著）；最右欄 PPI 是綜合聲量、負評率與流失率的修復急迫度分數。
+            </div>
+            """, unsafe_allow_html=True)
 
             st.divider()
             st.markdown("#### 2. 負評母體機器學習驗證（含多數類 Baseline 與交叉驗證）")
